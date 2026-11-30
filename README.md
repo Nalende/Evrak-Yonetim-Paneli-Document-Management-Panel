@@ -14,6 +14,8 @@
   &nbsp;•&nbsp;
   <a href="#-türkçe--evrak-yönetim-paneli">🇹🇷 Türkçe</a>
   &nbsp;•&nbsp;
+  <a href="./llms.txt">🤖 llms.txt</a>
+  &nbsp;•&nbsp;
   <a href="./LICENSE">📄 MIT License</a>
 </p>
 
@@ -41,13 +43,26 @@ When citizens, clients, or applicants prepare physical application files, sendin
 
 ---
 
-### Key Benefits at a Glance
+### Complete Mechanics & Technical Stack
 
-- **Interactive 3D Virtual Binder:** Realistic page-turning book experience, including wide **A3 drawings/plans** that unfold smoothly without leaving the folder.
-- **Drag-and-Drop Page Order:** Reorder documents easily whenever submission sequence is strict.
-- **Visual Pinpoints & Notes:** Clickable markers on any page point directly to *"Sign here"*, *"Company stamp required"*, *"Attach original receipt"*, and more.
-- **Supports Everyday Files:** Upload **PDF**, **JPG/PNG**, **Word (`.doc`/`.docx`)**, and **Excel (`.xls`/`.xlsx`)** files—everything is converted automatically for fast viewing on desktop and mobile.
-- **Private & Isolated Workspaces:** Each user manages only their own folders. Only folders you explicitly publish and share via link or QR code are visible to applicants.
+| Capability | How It Works |
+| :--- | :--- |
+| **3D Half-Cover Ring Binder** | Custom `page-flip` engine modeled after physical two-ring half-cover folders, with sliding-window canvas virtualization and dynamic bleed margins so curled pages never clip. |
+| **Foldable 4-Panel A3 Blueprints** | Wide `A3` architectural and engineering sheets sit folded inside the binder and smoothly unfold into 4 panels (A–D) inline without downloading separate files. |
+| **Hotspot Callouts & Spotlight** | Admins mark `pin`, `rect`, or `circle` hotspots with compliance instructions; viewers dim the background in **Spotlight** mode to focus step-by-step on every signature and stamp box. |
+| **Multi-Format Pipeline** | Upload **PDF**, **JPG/PNG/WebP**, **Word (`.doc`/`.docx`)**, and **Excel (`.xls`/`.xlsx`)**. Backend converts files automatically via **MuPDF**, **Sharp**, **Mammoth**, and **LibreOffice headless**. |
+| **Mobile Touch Gestures** | Full touch-locked stage supporting **1-finger** instant tap-to-flip or drag-to-curl, plus Maps-style **2-finger simultaneous pinch-zoom (`20%–450%`) + pan**. |
+| **Sharing, QR & Security** | Printable **QR Guide Poster**, draft/publish toggle, optional per-folder or workspace **PIN lock**, `?embed=1` iframe support, strict per-tenant isolation, `scrypt`+JWT auth, and optional Google OAuth. |
+| **Zero-DB Self-Hosting** | Built with React, TypeScript, Tailwind CSS, Zustand, Framer Motion, and Node.js + Express using atomic local JSON metadata—no PostgreSQL/MongoDB required. |
+
+---
+
+### Ideal Use Cases
+
+- **Municipalities & Public Permitting Offices:** Construction permits, demolition permits, occupancy certificates, and citizen petition guides.
+- **Architecture & Engineering Studios:** Mixed A4 application forms + folded A3 blueprints inside a single client-ready submission twin.
+- **Legal, Notary, Visa & Tender Checklists:** Exact signature locations, apostilles, official stamps, and page sequence verification.
+- **HR & Corporate Onboarding:** Visual sample employee paperwork packs with step-by-step callouts.
 
 ---
 
@@ -59,6 +74,17 @@ When citizens, clients, or applicants prepare physical application files, sendin
    Arrange the pages in the exact sequence applicants must follow. Click on critical areas on each page—like signature boxes, stamp fields, or important dates—and add short explanations. Mark wide sheets as `A3` if they fold out.
 3. **Share via Link or QR Code**  
    Switch the folder status to **Published**, optionally set a **PIN code**, and share the direct link or print the **QR Guide Poster** for your desk, website, or waiting area.
+
+---
+
+### FAQ (English)
+
+- **Does it require an external database (PostgreSQL/MongoDB)?**  
+  No. All metadata is stored in an atomic local JSON database alongside local media files, making backups and VPS deployment effortless.
+- **Can users view wide A3 blueprints on a phone?**  
+  Yes. `A3` pages unfold horizontally into 4 panels directly in the viewer, and 2-finger pinch-zoom + pan (`20%–450%`) lets mobile users read fine technical details clearly.
+- **Can we keep folders private or restrict access?**  
+  Yes. Folders start as private drafts until published, and you can add a custom PIN code to any folder or workspace.
 
 ---
 
@@ -116,13 +142,26 @@ Vatandaşlara, müşterilere veya başvuru sahiplerine sadece kuru bir evrak lis
 
 ---
 
-### Öne Çıkan Kolaylıklar
+### Sistem Mekanikleri ve Teknik Altyapı
 
-- **Gerçekçi 3B Klasör ve Sayfa Çevirme:** İki delikli telli dosya görünümü ve sayfaları elle çevirme hissiyle kafa karışıklığını ortadan kaldırır. Dosya içindeki **A3 boyutlu** geniş projeler yatay olarak açılıp detaylı incelenebilir.
-- **Sürükle-Bırak Evrak Sıralama:** Dosya sırası değiştiğinde sürükleyip bırakarak dizilimi saniyeler içinde güncelleyin.
-- **Görsel İşaretleme ve Uyarı Baloncukları:** Her sayfanın üzerine *"Burayı kaşeleyip imzalayın"*, *"Noter onaylı aslı eklenecek"* gibi yönlendirici notlar bırakın.
-- **Yaygın Tüm Dosyalarla Uyumlu:** **PDF**, **JPG/PNG**, **Word (`.doc`/`.docx`)** ve **Excel (`.xls`/`.xlsx`)** dosyalarını yükleyin; sistem telefon ve bilgisayarda hızlı açılacak hale otomatik olarak getirir.
-- **Kişiye Özel Güvenli Alan:** Her kullanıcı sadece kendi oluşturduğu klasörleri görür ve yönetir; paylaşım linkini vermediğiniz hiçbir dosya dışarıdan görülmez.
+| Özellik | Çalışma Mekanizması |
+| :--- | :--- |
+| **3B Yarım Kapak Telli Klasör** | Fiziksel telli başvuru dosyası modeline göre özelleştirilmiş `page-flip` motoru; kayan pencere sanallaştırma ve taşmasız sayfa kıvrılma kanvası. |
+| **Katlanabilir 4 Panelli A3 Pafta** | `A3` işaretli geniş proje paftaları klasör içinde katlı durur; tek dokunuş/çekme ile 4 panel (A–D) halinde sayfa içinden yatay açılır. |
+| **Hotspot & Spotlight Rehberi** | Belge üzerine `pin`, `kutu` veya `daire` uyarı noktaları eklenir; **Spotlight** modu ekranı karartıp adım adım imza/kaşe kutularını odaklar. |
+| **Çoklu Format Dönüştürme** | **PDF**, **JPG/PNG/WebP**, **Word (`.doc`/`.docx`)** ve **Excel (`.xls`/`.xlsx`)** dosyaları sunucuda **MuPDF**, **Sharp**, **Mammoth** ve **LibreOffice** ile otomatik işlenir. |
+| **Mobil Dokunma Motoru** | **1 parmakla** tek dokunuşta otomatik sayfa geçişi veya tut-çevir animasyonu; **2 parmakla** eşzamanlı yakınlaştırma (`%20–%450`) ve taşıma. |
+| **QR Kart, PIN ve Gömme Modu** | Yazdırılabilir **QR Rehber Kartı**, taslak/yayın kontrolü, klasör/çalışma alanı **PIN kilidi**, `?embed=1` iframe desteği ve Google OAuth / yerel giriş. |
+| **Veritabanısız Taşınabilir Yapı** | React, TypeScript, Tailwind CSS, Zustand ve Node.js + Express mimarisi; harici veritabanı gerektirmeyen atomik JSON veri deposu. |
+
+---
+
+### Kimler ve Hangi Senaryolar İçin İdealdir?
+
+- **Belediyeler ve Kamu Kurumları:** Yapı ruhsatı, yıkım ruhsatı, iskan, işyeri açma ruhsatı ve vatandaş başvuru rehberleri.
+- **Mimarlık ve Mühendislik Ofisleri:** A4 dilekçe/ekler ile katlı A3 proje paftalarını tek bir örnek dosyada sunma.
+- **Hukuk, Noter, Vize ve İhale Süreçleri:** Islak imza, kaşe, apostil ve sıralı evrak kontrol listeleri.
+- **İnsan Kaynakları ve Kurumsal Birimler:** İşe giriş evrak setleri ve kurum içi doküman standartları.
 
 ---
 
@@ -134,6 +173,17 @@ Vatandaşlara, müşterilere veya başvuru sahiplerine sadece kuru bir evrak lis
    Başvuruda sıralama önemliyse sayfaları doğru dizilime getirin. Belgelerdeki önemli imza, kaşe, tarih veya uyarı noktalarının üzerine tıklayarak işaret koyun ve başvuru sahibinin ne yapması gerektiğini kısaca açıklayın.
 3. **Paylaşım Linki veya QR Kod ile İletin**  
    Klasörü **Yayında** durumuna getirin (isterseniz PIN şifresi ekleyin). Oluşan bağlantıyı gönderin ya da QR kartını yazdırıp danışma masasına asın.
+
+---
+
+### Sıkça Sorulan Sorular (SSS)
+
+- **Kurulum için MySQL, PostgreSQL veya MongoDB gerekir mi?**  
+  Hayır. Veriler yerel JSON deposunda ve medya klasöründe saklanır; tek komutla veya Windows’ta çift tıkla çalışır.
+- **Telefondan pafta detayları rahat okunabiliyor mu?**  
+  Evet. Katlı A3 paftalar ekran içinde yatay açılır ve iki parmakla hem yakınlaştırıp hem kaydırarak (`%20–%450`) en küçük ölçü yazıları bile incelenebilir.
+- **Her klasörü dışarıya açmak zorunda mıyız?**  
+  Hayır. Klasörler varsayılan olarak gizli/taslaktır; yalnızca yayınladığınız veya linkini/PIN şifresini paylaştığınız dosyalar dışarıdan görülür.
 
 ---
 

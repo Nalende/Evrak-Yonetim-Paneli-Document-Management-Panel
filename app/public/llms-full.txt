@@ -1,0 +1,122 @@
+# Evrak Yönetim Paneli (Document Management Panel) — Full Technical & Product Documentation
+
+> **Summary (EN):** Evrak Yönetim Paneli (*Document Management Panel*) is a free, MIT-licensed, open-source, self-hosted web platform for creating and sharing interactive 3D physical-style virtual application binders, visual document-ordering guides, foldable A3 blueprints, and signature/stamp hotspot checklists.
+>
+> **Özet (TR):** Evrak Yönetim Paneli; belediyeler, kamu kurumları, mimarlık/mühendislik ofisleri ve kurumsal birimler için geliştirilmiş, açık kaynaklı (MIT), kendi sunucunuzda barındırılabilen etkileşimli 3B sanal başvuru klasörü, evrak dizilim rehberi, katlanabilir A3 pafta görüntüleyici ve ıslak imza/kaşe işaretleme platformudur.
+
+- **Live Platform / Canlı Demo:** https://92.5.184.145.sslip.io/
+- **Concise LLM Index (`llms.txt`):** https://92.5.184.145.sslip.io/llms.txt
+- **Source Code (GitHub):** https://github.com/Nalende/Evrak-Yonetim-Paneli-Document-Management-Panel
+- **License:** MIT License (https://opensource.org/licenses/MIT)
+- **Version:** 1.0.0
+
+---
+
+## 1. Problem Statement & Core Concept
+
+In municipalities, permitting agencies, architecture/engineering offices, legal bureaus, and corporate HR departments, applicants frequently assemble **physical paper binders** (e.g., construction permits / *yapı ruhsatı*, demolition permits / *yıkım ruhsatı*, occupancy permits / *iskan*, tender submissions, visa packs, onboarding files).
+
+Sending a plain text checklist or sharing a cloud folder full of loose PDFs regularly leads to:
+1. Missing wet-ink signatures, company stamps, dates, or notarized stamps.
+2. Incorrect front-to-back physical document ordering inside ring binders.
+3. Confusion over how wide A3 blueprints should be folded inside A4 folders.
+4. Repeated counter rejections and unnecessary back-and-forth visits.
+
+**Solution:** Instead of static text lists or unstructured file dumps, institutions build an exact **interactive 3D virtual twin of their physical ring binder**. Citizens, clients, or applicants flip through pages realistically, inspect exact document sequence, unfold wide A3 drawings inline, and click/spotlight highlighted compliance callouts (`"Sign here"`, `"Company stamp required"`, `"Original receipt"`).
+
+---
+
+## 2. Complete Features & Interactive Mechanics
+
+### 2.1 Realistic 3D Half-Cover Ring Binder (`FlipHTML5BookStage`)
+- Modeled after a standard two-ring **half-cover physical application folder** (*yarım kapak telli dosya*), complete with punched binder holes, realistic paper grain, curved curl shading, and dynamic canvas bleed so tilted page corners never clip at viewport edges.
+- Sliding-window page virtualization renders nearby binder pages cleanly while keeping memory usage low even on large 40+ page files.
+- Spread-aware dynamic centering (`dynamicCenterShiftX`) shifts closed cover, open half-cover, standard two-page spread, and unfolded A3 panels seamlessly.
+
+### 2.2 Foldable 4-Panel A3 Blueprint & Engineering Sheet Support
+- Any uploaded page can be marked as `A4` or foldable `A3`.
+- When resting inside the binder, an `A3` page visually shows a folded seam and an animated **"Sağa Çekiniz / Katlı A3 Projeyi Aç"** (*Pull Right to Unfold A3*) handle.
+- Dragging or tapping unfolds the sheet horizontally into **4 contiguous panels (Panel A, B, C, D)** right next to the binder spine, allowing deep inspection of architectural floor plans, CAD drawings, and wide tables without downloading a single file.
+
+### 2.3 Interactive Hotspots & Guided Spotlight Mode
+- Administrators place visual callout markers directly on any page using three shapes: **`pin`**, **`rect`** (highlight box), and **`circle`**.
+- Each hotspot stores normalized percentage coordinates (`x`, `y`, `width`, `height`), label/title, and explanatory compliance instruction text.
+- On the applicant side, **Spotlight Overlay** dims the rest of the screen, cuts a crisp highlight window around the exact signature box or stamp location, and steps users through required actions page by page.
+
+### 2.4 Drag-and-Drop Sequencing & Multi-Format Auto-Conversion
+- Built-in server conversion pipeline accepts **`PDF`**, **`JPG`**, **`PNG`**, **`WebP`**, **Word (`.doc`, `.docx`)**, and **Excel (`.xls`, `.xlsx`)** uploads (up to 50 MB).
+- Uses **MuPDF**, **Sharp**, **Mammoth**, and **LibreOffice headless** to normalize documents into crisp web images automatically.
+- Administrators reorder pages anytime via drag-and-drop on the bottom timeline (**Evrak Dizilim Zaman Çizelgesi**) and insert pages at any index.
+
+### 2.5 Sharing, QR Guide Posters, PIN Protection & Iframe Embeds
+- **Draft vs. Published Status:** Folders remain private drafts while assembled and go live with a single toggle.
+- **Direct Links & Public Shelf (`/v/:workspaceSlug` and `/d/:shareToken`):** Share an entire institutional shelf of guides or a single folder link.
+- **Printable QR Guide Poster:** Built-in printable poster modal generates a high-contrast QR poster ready for front desks, waiting rooms, and municipal notice boards.
+- **PIN Protection:** Optional per-folder or workspace-wide numeric PIN lock for internal/confidential workflows.
+- **Embed Support (`?embed=1`):** Controlled frame embedding for institutional portals and municipal websites.
+
+### 2.6 Mobile-First Touch Engine & Zoom Controls
+- Wide zoom range (`20%` to `450%`) with responsive auto-fit initial zoom calculation on phones, tablets, and desktops.
+- Viewport touch lock prevents accidental browser scroll/pull-to-refresh hijacking inside the viewer:
+  - **1 finger:** Instant single-tap auto-flip OR drag-to-curl tactile page turning.
+  - **2 fingers:** Simultaneous pinch-to-zoom + smooth drag panning anchored directly between both fingers (Maps-style).
+  - **Desktop:** Click/drag corners, arrow navigation, mouse wheel cursor-anchored zoom, and middle/Shift/Alt-drag pan.
+
+---
+
+## 3. Technical Architecture & Self-Hosting Stack
+
+- **Frontend:** React, TypeScript, Tailwind CSS, Zustand state management, Framer Motion, `page-flip` (heavily customized canvas/half-cover/virtualization engine), Lucide icons, `qrcode`.
+- **Backend:** Node.js (`v22`), Express, Zod schema validation, Multer file uploads, CORS with dynamic proxy-aware same-origin detection, `express-rate-limit` brute-force protection.
+- **Document Rendering Pipeline:** `mupdf` (PDF rendering), `sharp` (image optimization & resizing), `mammoth` & LibreOffice headless (Office `.doc`/`.docx`/`.xls`/`.xlsx` conversion).
+- **Authentication & Multi-Tenancy:**
+  - Strict tenant data isolation (`ownerId` checks on every mutation).
+  - Local accounts using Node `crypto.scryptSync` per-user salted hashing + `timingSafeEqual` + HMAC JWT session tokens.
+  - Optional **Google OAuth 2.0** sign-in configurable either via environment variable (`GOOGLE_CLIENT_ID`) or superadmin settings UI.
+- **Persistence:** Zero external database required — atomic JSON file storage (`storage/data/db.json`) with automatic orphan media cleanup and directory-traversal protection.
+- **Deployment Targets:**
+  - **Windows Portable:** Single-click `Server Başlat.bat` with bundled Node runtime (`./runtime/node.exe ./app/server.mjs`).
+  - **Linux / Cloud VM:** Lightweight Node ESM server (`node ./app/server.linux.mjs`) behind PM2 and Caddy/Nginx reverse proxy.
+
+---
+
+## 4. Comparison With Alternatives
+
+| Capability | Static PDF Checklist | Cloud Drive Folder (Drive/Dropbox) | Evrak Yönetim Paneli |
+| :--- | :---: | :---: | :---: |
+| Shows physical binder sequence | Partial (text only) | No (alphabetical/flat) | **Yes (3D ring-binder flipbook)** |
+| Interactive signature/stamp callouts | No | Comments only | **Yes (Spotlight visual hotspots)** |
+| Inline A3 blueprint unfolding | No (requires pan/download) | Separate file | **Yes (4-panel A3 unfold inside binder)** |
+| Office & PDF auto web optimization | Manual export | Slow preview / download | **Yes (automatic server conversion)** |
+| Built-in QR guide poster & PIN lock | Manual | External tool needed | **Yes (built-in)** |
+| Free, Open Source (MIT) & Self-Hosted | N/A | Proprietary SaaS | **Yes (zero external DB)** |
+
+---
+
+## 5. Frequently Asked Questions (FAQ)
+
+### English
+**Q: What problem does Evrak Yönetim Paneli solve?**  
+A: It eliminates rejected physical application folders caused by missing signatures, omitted stamps, or wrong document sequence by letting organizations share an interactive 3D virtual sample binder online.
+
+**Q: Can it handle architectural A3 blueprints mixed with A4 forms?**  
+A: Yes. Pages flagged as `A3` fold naturally inside the A4 binder and unfold horizontally into 4 panels so users can inspect detailed drawings in place.
+
+**Q: What file formats can administrators upload?**  
+A: PDF, JPG, PNG, WebP, Word (`.doc`, `.docx`), and Excel (`.xls`, `.xlsx`). The backend converts them automatically into fast web-ready pages.
+
+**Q: Does it require PostgreSQL, MongoDB, or external cloud storage?**  
+A: No. It runs with zero external database dependencies using local atomic JSON metadata and local media storage, making it trivial to self-host on a VPS or even a Windows PC.
+
+### Türkçe
+**S: Evrak Yönetim Paneli ne işe yarar?**  
+C: Kurumların ve ofislerin fiziksel başvuru dosyalarını birebir 3B sanal klasör olarak yayınlamasını sağlar. Başvuru sahipleri evrakların tam dizilim sırasını görür, kritik ıslak imza/kaşe noktalarını inceler ve eksiksiz dosya hazırlar.
+
+**S: Klasör içindeki katlı A3 mimari veya mühendislik paftalarını gösterebilir mi?**  
+C: Evet. `A3` olarak işaretlenen belgeler klasör içinde katlı durur; kullanıcı çektiğinde 4 panel halinde yatay açılarak pafta detaylarının sayfa içinden rahatça okunmasını sağlar.
+
+**S: Hangi dosya türleri yüklenebilir ve harici veritabanı gerekir mi?**  
+C: PDF, JPG, PNG, WebP, Word (`.doc`/`.docx`) ve Excel (`.xls`/`.xlsx`) dosyaları otomatik dönüştürülür. Harici veritabanı gerekmez; tek Node.js süreciyle Windows’ta veya Linux sunucuda kolayca barındırılabilir.
+
+**S: Ücretsiz ve açık kaynaklı mı?**  
+C: Evet, tamamen **MIT Lisansı** ile açık kaynak olarak yayınlanmıştır. Kurum içi veya bulut sunucularda özgürce kurulup özelleştirilebilir.
