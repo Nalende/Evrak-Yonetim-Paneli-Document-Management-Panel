@@ -530,7 +530,7 @@ function normalizeDbStructure(rawParsed: Partial<DatabaseSchema> | null | undefi
 
 async function writeDbAtomic(db: DatabaseSchema): Promise<void> {
   const tmpPath = `${DB_PATH}.tmp.${Date.now()}.${Math.random().toString(16).slice(2, 6)}`;
-  await fs.writeFile(tmpPath, JSON.stringify(db, null, 2), 'utf-8');
+  await fs.writeFile(tmpPath, JSON.stringify(db, null, 2), { encoding: 'utf-8', mode: 0o600 });
   await fs.rename(tmpPath, DB_PATH);
 }
 
@@ -594,6 +594,9 @@ export interface ProcessedPageImage {
 
 const MAX_PDF_PAGES = 150;
 const SHARP_MAX_INPUT_PIXELS = 100_000_000;
+const MAX_FOLDERS_PER_USER = 50;
+const MAX_PAGES_PER_FOLDER = 200;
+const MAX_HOTSPOTS_PER_PAGE = 50;
 
 export async function processAndSavePageImage(
   folderId: string,
@@ -768,6 +771,8 @@ const CANDIDATE_LIBREOFFICE_PATHS = [
   process.env.LIBREOFFICE_PATH,
   'C:\\Program Files\\LibreOffice\\program\\soffice.exe',
   'C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe',
+  '/usr/bin/soffice',
+  '/usr/local/bin/soffice',
   'soffice',
 ].filter(Boolean) as string[];
 
@@ -775,7 +780,8 @@ async function findLibreOfficeExecutable(): Promise<string | null> {
   for (const candidate of CANDIDATE_LIBREOFFICE_PATHS) {
     if (candidate === 'soffice') {
       try {
-        await execFileAsync('where.exe', ['soffice']);
+        const whichCmd = process.platform === 'win32' ? 'where.exe' : 'which';
+        await execFileAsync(whichCmd, ['soffice']);
         return 'soffice';
       } catch {
         continue;
@@ -819,6 +825,7 @@ export async function tryConvertOfficeViaLibreOffice(
         '--headless',
         '--nologo',
         '--nofirststartwizard',
+        '--norestore',
         `-env:UserInstallation=${profileUri}`,
         '--convert-to',
         'pdf',
@@ -826,7 +833,7 @@ export async function tryConvertOfficeViaLibreOffice(
         workDir,
         inputPath,
       ],
-      { timeout: 120_000 }
+      { timeout: 60_000 }
     );
 
     return await fs.readFile(outputPath);
@@ -881,7 +888,7 @@ export async function renderDocxFallbackToBuffers(
     const text = rawResult.value?.trim() || `Belge İçeriği: ${fileName}`;
     const allLines = wrapTextLines(text, 78);
     const linesPerPage = 44;
-    const totalPages = Math.max(1, Math.ceil(allLines.length / linesPerPage));
+    const totalPages = Math.min(MAX_PDF_PAGES, Math.max(1, Math.ceil(allLines.length / linesPerPage)));
     const buffers: Buffer[] = [];
 
     for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
@@ -933,7 +940,7 @@ export async function renderSpreadsheetFallbackToBuffers(
     const workbook = XLSX.read(inputBuffer, { type: 'buffer' });
     const buffers: Buffer[] = [];
 
-    for (const sheetName of workbook.SheetNames) {
+    for (const sheetName of workbook.SheetNames.slice(0, 30)) {
       const sheet = workbook.Sheets[sheetName];
       const rows = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1, defval: '' });
       const width = 1654;
@@ -1202,6 +1209,12 @@ const apiRateLimiter = createRateLimiter({
   max: 360,
   message: 'Çok fazla istek gönderildi. Lütfen kısa bir süre sonra tekrar deneyin.',
   skip: (req) => req.path === '/health',
+});
+
+const uploadRateLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  message: 'Çok fazla dosya yükleme isteği gönderildi. Lütfen birkaç dakika sonra tekrar deneyin.',
 });
 
 const pinFailureTracker = createPinFailureTracker(12, 10 * 60 * 1000);
@@ -2159,9 +2172,13 @@ foldersRouter.post('/', requireAuth, async (req: AuthenticatedRequest, res, next
     }
 
     const ownerId = req.authUser!.id;
+    const isSuperAdmin = req.authUser!.role === 'superadmin';
     const newFolder = await mutateDb((db) => {
       const now = new Date().toISOString();
       const myFolders = db.folders.filter((f) => f.ownerId === ownerId);
+      if (!isSuperAdmin && myFolders.length >= MAX_FOLDERS_PER_USER) {
+        throw new AppError('FORBIDDEN', `Maksimum klasör sınırına (${MAX_FOLDERS_PER_USER}) ulaşıldı.`, 403);
+      }
       const title =
         parsed.data.title || generateUniqueDefaultTitle(myFolders.map((f) => f.title));
 
@@ -2242,7 +2259,7 @@ foldersRouter.patch('/:folderId', requireAuth, async (req: AuthenticatedRequest,
 
 foldersRouter.delete('/:folderId', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
-    const folderId = assertSafePathSegment(req.params.folderId, 'klasör kimliği');
+    const folderId = assertSafePathSegment(String(req.params.folderId || ''), 'klasör kimliği');
     const ownerId = req.authUser!.id;
 
     await mutateDb((db) => {
@@ -2289,7 +2306,7 @@ function decodeMulterFileName(name: string): string {
   }
 }
 
-pagesRouter.post('/', requireAuth, upload.array('files', 20), async (req: AuthenticatedRequest, res, next) => {
+pagesRouter.post('/', requireAuth, uploadRateLimiter, upload.array('files', 20), async (req: AuthenticatedRequest, res, next) => {
   try {
     const { folderId: rawFolderId } = req.params as Record<string, string>;
     const folderId = assertSafePathSegment(rawFolderId, 'klasör kimliği');
@@ -2306,6 +2323,13 @@ pagesRouter.post('/', requireAuth, upload.array('files', 20), async (req: Authen
     }
     if (targetFolder.ownerId !== ownerId) {
       throw new AppError('FORBIDDEN', 'Bu klasöre evrak ekleme yetkiniz yok.', 403);
+    }
+    if (targetFolder.pages.length >= MAX_PAGES_PER_FOLDER) {
+      throw new AppError(
+        'FILE_TOO_LARGE',
+        `Bir klasörde en fazla ${MAX_PAGES_PER_FOLDER} sayfa bulunabilir.`,
+        413
+      );
     }
 
     const rawInsertAt = req.body?.insertAtIndex;
@@ -2340,28 +2364,43 @@ pagesRouter.post('/', requireAuth, upload.array('files', 20), async (req: Authen
       }
     }
 
-    const updatedFolder = await mutateDb((db) => {
-      const folder = db.folders.find((f) => f.id === folderId);
-      if (!folder) {
-        throw new AppError('NOT_FOUND', 'Evrak eklenecek klasör bulunamadı.', 404);
-      }
-      if (folder.ownerId !== ownerId) {
-        throw new AppError('FORBIDDEN', 'Bu klasöre evrak ekleme yetkiniz yok.', 403);
-      }
+    let updatedFolder: FolderItem;
+    try {
+      updatedFolder = await mutateDb((db) => {
+        const folder = db.folders.find((f) => f.id === folderId);
+        if (!folder) {
+          throw new AppError('NOT_FOUND', 'Evrak eklenecek klasör bulunamadı.', 404);
+        }
+        if (folder.ownerId !== ownerId) {
+          throw new AppError('FORBIDDEN', 'Bu klasöre evrak ekleme yetkiniz yok.', 403);
+        }
+        if (folder.pages.length + createdPageItems.length > MAX_PAGES_PER_FOLDER) {
+          throw new AppError(
+            'FILE_TOO_LARGE',
+            `Bir klasörde en fazla ${MAX_PAGES_PER_FOLDER} sayfa bulunabilir.`,
+            413
+          );
+        }
 
-      folder.pages.sort((a, b) => a.orderIndex - b.orderIndex);
-      const insertIndex =
-        parsedInsertAt !== undefined && !Number.isNaN(parsedInsertAt)
-          ? Math.max(0, Math.min(folder.pages.length, parsedInsertAt))
-          : folder.pages.length;
+        folder.pages.sort((a, b) => a.orderIndex - b.orderIndex);
+        const insertIndex =
+          parsedInsertAt !== undefined && !Number.isNaN(parsedInsertAt)
+            ? Math.max(0, Math.min(folder.pages.length, parsedInsertAt))
+            : folder.pages.length;
 
-      folder.pages.splice(insertIndex, 0, ...createdPageItems);
-      folder.pages.forEach((p, idx) => {
-        p.orderIndex = idx;
+        folder.pages.splice(insertIndex, 0, ...createdPageItems);
+        folder.pages.forEach((p, idx) => {
+          p.orderIndex = idx;
+        });
+        folder.updatedAt = new Date().toISOString();
+        return folder;
       });
-      folder.updatedAt = new Date().toISOString();
-      return folder;
-    });
+    } catch (err) {
+      await Promise.all(
+        createdPageItems.map((p) => deletePageMediaFiles(p.imageUrl, p.thumbnailUrl))
+      );
+      throw err;
+    }
 
     res.status(201).json({
       folder: updatedFolder,
@@ -2419,9 +2458,11 @@ pagesRouter.put('/reorder', requireAuth, async (req: AuthenticatedRequest, res, 
   }
 });
 
-pagesRouter.post('/:pageId/replace', requireAuth, upload.single('file'), async (req: AuthenticatedRequest, res, next) => {
+pagesRouter.post('/:pageId/replace', requireAuth, uploadRateLimiter, upload.single('file'), async (req: AuthenticatedRequest, res, next) => {
   try {
-    const { folderId, pageId } = req.params as Record<string, string>;
+    const { folderId: rawFolderId, pageId: rawPageId } = req.params as Record<string, string>;
+    const folderId = assertSafePathSegment(rawFolderId, 'klasör kimliği');
+    const pageId = assertSafePathSegment(rawPageId, 'sayfa kimliği');
     const ownerId = req.authUser!.id;
     const file = req.file;
     if (!file) {
@@ -2518,7 +2559,7 @@ pagesRouter.patch('/:pageId', requireAuth, async (req: AuthenticatedRequest, res
     const ownerId = req.authUser!.id;
     const schema = z.object({
       paperSize: PaperSizeSchema.optional(),
-      hotspots: z.array(HotspotSchema).optional(),
+      hotspots: z.array(HotspotSchema).max(MAX_HOTSPOTS_PER_PAGE).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -2613,6 +2654,7 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 
   const isEmbed = req.query.embed === '1';
   if (!isEmbed) {
@@ -2679,7 +2721,7 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '1mb' }));
 app.use('/api', apiRateLimiter);
 
 app.use(
@@ -2742,6 +2784,16 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     return;
   }
 
+  if (err instanceof URIError || (err instanceof SyntaxError && (err as any).status === 400)) {
+    res.status(400).json({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'Geçersiz istek formatı.',
+      },
+    });
+    return;
+  }
+
   console.error('Unhandled Server Error:', err);
   res.status(500).json({
     error: {
@@ -2757,12 +2809,20 @@ async function start() {
   if (cleaned > 0) {
     console.log(`[STORAGE] ${cleaned} adet kullanılmayan yetim medya öğesi temizlendi.`);
   }
-  app.listen(PORT, () => {
-    console.log(`[SERVER] 3D Fiziksel Dosya Rehberi Platformu çalışıyor: http://localhost:${PORT}`);
+  const host = (process.env.HOST || '').trim();
+  const onListening = () => {
+    console.log(
+      `[SERVER] 3D Fiziksel Dosya Rehberi Platformu çalışıyor: http://${host || 'localhost'}:${PORT}`
+    );
     if (process.env.AUTO_OPEN_BROWSER === '1' && process.platform === 'win32') {
       execFile('cmd.exe', ['/c', 'start', '', `http://localhost:${PORT}`], () => {});
     }
-  });
+  };
+  if (host) {
+    app.listen(PORT, host, onListening);
+  } else {
+    app.listen(PORT, onListening);
+  }
 }
 
 start().catch((err) => {
