@@ -4330,6 +4330,8 @@ const HeroSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth }) => {
           src="/assets/landing/hero-bg.webp"
           width={1376}
           height={768}
+          fetchPriority="high"
+          decoding="sync"
           alt="Ceviz masa üzerinde açık kraft klasör, resmi evrak sayfası, sarı vurgulu imza alanı, mavi kurum kaşesi ve katlanabilir A3 proje paftası"
           className="w-full h-auto block select-none"
           style={{
@@ -4444,8 +4446,12 @@ const HeroSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth }) => {
         <div className="relative mx-auto max-w-[680px]">
           <img
             src="/assets/landing/hero-binder.webp"
+            srcSet="/assets/landing/hero-binder-sm.webp 680w, /assets/landing/hero-binder.webp 960w"
+            sizes="(max-width: 768px) 92vw, 680px"
             width={960}
             height={768}
+            fetchPriority="high"
+            decoding="sync"
             alt="Ceviz masa üzerinde açık duran telli başvuru klasörü, ıslak imza alanı, mavi resmi kaşe ve katlanabilir A3 proje paftası"
             className="w-full h-auto block select-none"
             style={{
@@ -4499,6 +4505,7 @@ const BenefitsSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth }) =
               WebkitMaskImage: 'linear-gradient(to right, rgba(0,0,0,1) 66%, rgba(0,0,0,0) 100%)',
             }}
             loading="lazy"
+            decoding="async"
           />
           <div
             aria-hidden="true"
@@ -4574,6 +4581,7 @@ const BenefitsSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth }) =
                 WebkitMaskImage: 'linear-gradient(to right, rgba(0,0,0,1) 70%, rgba(0,0,0,0) 100%)',
               }}
               loading="lazy"
+              decoding="async"
             />
             <div
               aria-hidden="true"
@@ -4616,6 +4624,7 @@ const BenefitsSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth }) =
                 WebkitMaskImage: 'linear-gradient(to right, rgba(0,0,0,1) 70%, rgba(0,0,0,0) 100%)',
               }}
               loading="lazy"
+              decoding="async"
             />
             <div
               aria-hidden="true"
@@ -4982,6 +4991,8 @@ const FinalCTAAndFooter: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth })
       height={768}
       alt=""
       aria-hidden="true"
+      loading="lazy"
+      decoding="async"
       className="hidden sm:block pointer-events-none select-none absolute inset-y-0 left-0 h-full w-auto aspect-[1376/768] object-cover object-left opacity-95"
       style={{
         maskImage:
