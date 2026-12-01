@@ -876,7 +876,7 @@ export const apiClient = {
     newPassword?: string;
     googleClientId?: string;
     allowPublicRegistration?: boolean;
-  }): Promise<{ user: AuthUser; googleClientId: string; allowPublicRegistration: boolean }> {
+  }): Promise<{ user: AuthUser; googleClientId: string; allowPublicRegistration: boolean; token?: string }> {
     return requestJson('/api/workspace/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -885,9 +885,9 @@ export const apiClient = {
   },
 
   async getPublicWorkspace(identifier: string, pin?: string): Promise<PublicWorkspaceResponse> {
-    const qs = pin ? `?pin=${encodeURIComponent(pin)}` : '';
     return requestJson<PublicWorkspaceResponse>(
-      `/api/public/workspace/${encodeURIComponent(identifier)}${qs}`
+      `/api/public/workspace/${encodeURIComponent(identifier)}`,
+      pin ? { headers: { 'X-Access-Pin': pin } } : undefined
     );
   },
   async getPublicFolder(
@@ -896,11 +896,11 @@ export const apiClient = {
     workspaceId?: string
   ): Promise<PublicFolderResponse> {
     const params = new URLSearchParams();
-    if (pin) params.set('pin', pin);
     if (workspaceId) params.set('workspace', workspaceId);
     const qs = params.toString() ? `?${params.toString()}` : '';
     return requestJson<PublicFolderResponse>(
-      `/api/public/folder/${encodeURIComponent(identifier)}${qs}`
+      `/api/public/folder/${encodeURIComponent(identifier)}${qs}`,
+      pin ? { headers: { 'X-Access-Pin': pin } } : undefined
     );
   },
 
@@ -909,12 +909,16 @@ export const apiClient = {
     workspace?: PublicWorkspace | null;
     requiresPin?: boolean;
   }> {
-    const qs = pin ? `?pin=${encodeURIComponent(pin)}` : '';
-    return requestJson(`/api/folders${qs}`);
+    return requestJson(
+      '/api/folders',
+      pin ? { headers: { 'X-Access-Pin': pin } } : undefined
+    );
   },
   async getFolder(folderId: string, pin?: string): Promise<PublicFolderResponse> {
-    const qs = pin ? `?pin=${encodeURIComponent(pin)}` : '';
-    return requestJson<PublicFolderResponse>(`/api/folders/${encodeURIComponent(folderId)}${qs}`);
+    return requestJson<PublicFolderResponse>(
+      `/api/folders/${encodeURIComponent(folderId)}`,
+      pin ? { headers: { 'X-Access-Pin': pin } } : undefined
+    );
   },
   async createFolder(title?: string): Promise<FolderItem> {
     const data = await requestJson<{ folder: FolderItem }>('/api/folders', {
@@ -1749,6 +1753,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ isSubmitting: true, error: null });
     try {
       const res = await apiClient.updateWorkspaceSettings(payload);
+      if (res.token) setStoredToken(res.token);
       set({
         user: res.user,
         googleClientId: res.googleClientId,

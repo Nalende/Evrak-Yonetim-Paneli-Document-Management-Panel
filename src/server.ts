@@ -12,7 +12,7 @@ import mammoth from 'mammoth';
 import multer from 'multer';
 import { customAlphabet } from 'nanoid';
 import sharp from 'sharp';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { z } from 'zod';
 
 sharp.cache(false);
@@ -153,6 +153,7 @@ export interface UserItem {
   googleSub?: string;
   avatarUrl?: string;
   role: 'superadmin' | 'user';
+  tokenVersion?: number;
   createdAt: string;
 }
 
@@ -314,6 +315,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 interface TokenPayload {
   sub: string;
   role: 'superadmin' | 'user';
+  tv?: number;
   iat: number;
   exp: number;
 }
@@ -332,6 +334,7 @@ export function signToken(user: UserItem, secret: string): string {
   const payloadObj: TokenPayload = {
     sub: user.id,
     role: user.role,
+    tv: user.tokenVersion ?? 1,
     iat: nowSec,
     exp: nowSec + 60 * 60 * 24 * 30, // 30 gün
   };
@@ -592,11 +595,72 @@ export interface ProcessedPageImage {
   naturalHeight: number;
 }
 
-const MAX_PDF_PAGES = 150;
 const SHARP_MAX_INPUT_PIXELS = 100_000_000;
-const MAX_FOLDERS_PER_USER = 50;
-const MAX_PAGES_PER_FOLDER = 200;
-const MAX_HOTSPOTS_PER_PAGE = 50;
+const MAX_FILES_PER_UPLOAD_BASE = 40;
+const MAX_UPLOAD_FILE_BYTES_BASE = 120 * 1024 * 1024;
+const MAX_PDF_PAGES_BASE = 200;
+const MAX_FOLDERS_PER_USER_BASE = 30;
+const MAX_PAGES_PER_FOLDER_BASE = 300;
+const MAX_HOTSPOTS_PER_PAGE_BASE = 20;
+const MAX_UPLOAD_FILES_PER_10MIN_BASE = 40;
+const MAX_SPREADSHEET_SHEETS_BASE = 30;
+const LO_ISOLATED_SCRIPT_PATH = '/usr/local/bin/lo-convert-isolated.sh';
+
+export interface AdaptiveLimits {
+  usedRatio: number;
+  halved: boolean;
+  diskFull: boolean;
+  maxFilesPerUpload: number;
+  maxFileSizeBytes: number;
+  maxPdfPages: number;
+  maxFoldersPerUser: number;
+  maxPagesPerFolder: number;
+  maxHotspotsPerPage: number;
+  maxUploadFilesPer10Min: number;
+  maxSpreadsheetSheets: number;
+}
+
+let cachedAdaptiveLimits: { expiresAt: number; value: AdaptiveLimits } | null = null;
+
+async function getAdaptiveLimits(): Promise<AdaptiveLimits> {
+  const now = Date.now();
+  if (cachedAdaptiveLimits && cachedAdaptiveLimits.expiresAt > now) {
+    return cachedAdaptiveLimits.value;
+  }
+
+  let usedRatio = 0;
+  try {
+    await ensureDirectories();
+    const stat = await (fs as any).statfs(STORAGE_ROOT);
+    if (stat && typeof stat.blocks === 'number' && stat.blocks > 0) {
+      usedRatio = Math.max(0, Math.min(1, 1 - stat.bavail / stat.blocks));
+    }
+  } catch {
+    usedRatio = 0;
+  }
+
+  const diskFull = usedRatio >= 0.92;
+  const halved = usedRatio >= 0.5;
+  const scale = halved ? 0.5 : 1;
+  const scaled = (base: number) => Math.max(1, Math.floor(base * scale));
+
+  const value: AdaptiveLimits = {
+    usedRatio,
+    halved,
+    diskFull,
+    maxFilesPerUpload: scaled(MAX_FILES_PER_UPLOAD_BASE),
+    maxFileSizeBytes: scaled(MAX_UPLOAD_FILE_BYTES_BASE),
+    maxPdfPages: scaled(MAX_PDF_PAGES_BASE),
+    maxFoldersPerUser: scaled(MAX_FOLDERS_PER_USER_BASE),
+    maxPagesPerFolder: scaled(MAX_PAGES_PER_FOLDER_BASE),
+    maxHotspotsPerPage: scaled(MAX_HOTSPOTS_PER_PAGE_BASE),
+    maxUploadFilesPer10Min: scaled(MAX_UPLOAD_FILES_PER_10MIN_BASE),
+    maxSpreadsheetSheets: scaled(MAX_SPREADSHEET_SHEETS_BASE),
+  };
+
+  cachedAdaptiveLimits = { expiresAt: now + 30_000, value };
+  return value;
+}
 
 export async function processAndSavePageImage(
   folderId: string,
@@ -662,7 +726,8 @@ export async function deletePageMediaFiles(imageUrl: string, thumbnailUrl: strin
 
 export async function forEachPdfRenderedPage(
   pdfBuffer: Buffer,
-  onPagePng: (pngBuffer: Buffer, pageIndex: number) => Promise<void>
+  onPagePng: (pngBuffer: Buffer, pageIndex: number) => Promise<void>,
+  maxPages = MAX_PDF_PAGES_BASE
 ): Promise<void> {
   let doc: any = null;
   try {
@@ -680,10 +745,10 @@ export async function forEachPdfRenderedPage(
     if (pageCount <= 0) {
       throw new AppError('CONVERSION_FAILED', 'PDF dosyasında geçerli bir sayfa bulunamadı.', 422);
     }
-    if (pageCount > MAX_PDF_PAGES) {
+    if (pageCount > maxPages) {
       throw new AppError(
         'FILE_TOO_LARGE',
-        `Tek bir PDF dosyasında en fazla ${MAX_PDF_PAGES} sayfa işlenebilir (Yüklenen: ${pageCount} sayfa).`,
+        `Tek bir PDF dosyasında en fazla ${maxPages} sayfa işlenebilir (Yüklenen: ${pageCount} sayfa).`,
         413
       );
     }
@@ -817,24 +882,34 @@ export async function tryConvertOfficeViaLibreOffice(
 
   try {
     await fs.writeFile(inputPath, inputBuffer);
-    const profileUri = `file:///${profileDir.replace(/\\/g, '/')}`;
-
-    await execFileAsync(
-      soffice,
-      [
-        '--headless',
-        '--nologo',
-        '--nofirststartwizard',
-        '--norestore',
-        `-env:UserInstallation=${profileUri}`,
-        '--convert-to',
-        'pdf',
-        '--outdir',
-        workDir,
-        inputPath,
-      ],
-      { timeout: 60_000 }
-    );
+    if (process.platform === 'linux' && fsSync.existsSync(LO_ISOLATED_SCRIPT_PATH)) {
+      await fs.chmod(workDir, 0o777).catch(() => {});
+      await fs.chmod(profileDir, 0o777).catch(() => {});
+      await fs.chmod(inputPath, 0o644).catch(() => {});
+      await execFileAsync(
+        'sudo',
+        ['-n', LO_ISOLATED_SCRIPT_PATH, workDir, profileDir, `input${ext}`],
+        { timeout: 60_000 }
+      );
+    } else {
+      const profileUri = `file:///${profileDir.replace(/\\/g, '/')}`;
+      await execFileAsync(
+        soffice,
+        [
+          '--headless',
+          '--nologo',
+          '--nofirststartwizard',
+          '--norestore',
+          `-env:UserInstallation=${profileUri}`,
+          '--convert-to',
+          'pdf',
+          '--outdir',
+          workDir,
+          inputPath,
+        ],
+        { timeout: 60_000 }
+      );
+    }
 
     return await fs.readFile(outputPath);
   } catch (err) {
@@ -881,14 +956,15 @@ function wrapTextLines(text: string, maxCharsPerLine: number): string[] {
 
 export async function renderDocxFallbackToBuffers(
   inputBuffer: Buffer,
-  fileName: string
+  fileName: string,
+  maxPages = MAX_PDF_PAGES_BASE
 ): Promise<Buffer[]> {
   try {
     const rawResult = await mammoth.extractRawText({ buffer: inputBuffer });
     const text = rawResult.value?.trim() || `Belge İçeriği: ${fileName}`;
     const allLines = wrapTextLines(text, 78);
     const linesPerPage = 44;
-    const totalPages = Math.min(MAX_PDF_PAGES, Math.max(1, Math.ceil(allLines.length / linesPerPage)));
+    const totalPages = Math.min(maxPages, Math.max(1, Math.ceil(allLines.length / linesPerPage)));
     const buffers: Buffer[] = [];
 
     for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
@@ -934,15 +1010,26 @@ export async function renderDocxFallbackToBuffers(
 
 export async function renderSpreadsheetFallbackToBuffers(
   inputBuffer: Buffer,
-  fileName: string
+  fileName: string,
+  maxSheets = MAX_SPREADSHEET_SHEETS_BASE
 ): Promise<Buffer[]> {
   try {
-    const workbook = XLSX.read(inputBuffer, { type: 'buffer' });
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(inputBuffer as any);
     const buffers: Buffer[] = [];
 
-    for (const sheetName of workbook.SheetNames.slice(0, 30)) {
-      const sheet = workbook.Sheets[sheetName];
-      const rows = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1, defval: '' });
+    for (const worksheet of workbook.worksheets.slice(0, maxSheets)) {
+      const sheetName = worksheet.name || 'Sayfa';
+      const rows: string[][] = [];
+      for (let rIdx = 1; rIdx <= Math.min(worksheet.rowCount || 0, 38); rIdx++) {
+        const row = worksheet.getRow(rIdx);
+        const rowVals: string[] = [];
+        for (let cIdx = 1; cIdx <= 8; cIdx++) {
+          const cellVal = row.getCell(cIdx).text ?? '';
+          rowVals.push(String(cellVal));
+        }
+        rows.push(rowVals);
+      }
       const width = 1654;
       const height = 2339;
       const maxRows = Math.min(rows.length || 1, 38);
@@ -1064,10 +1151,13 @@ export async function ingestDocumentToPageImages(
   folderId: string,
   fileBuffer: Buffer,
   originalName: string,
-  createIdFn: () => string
+  createIdFn: () => string,
+  limits?: AdaptiveLimits
 ): Promise<Array<{ pageId: string; processed: ProcessedPageImage }>> {
   const kind = detectFileKind(fileBuffer, originalName);
   const ext = path.extname(originalName).toLowerCase();
+  const maxPdfPages = limits?.maxPdfPages ?? MAX_PDF_PAGES_BASE;
+  const maxSheets = limits?.maxSpreadsheetSheets ?? MAX_SPREADSHEET_SHEETS_BASE;
   const results: Array<{ pageId: string; processed: ProcessedPageImage }> = [];
 
   if (kind === 'image') {
@@ -1078,29 +1168,37 @@ export async function ingestDocumentToPageImages(
   }
 
   if (kind === 'pdf') {
-    await forEachPdfRenderedPage(fileBuffer, async (pngBuf) => {
-      const pageId = createIdFn();
-      const processed = await processAndSavePageImage(folderId, pageId, pngBuf);
-      results.push({ pageId, processed });
-    });
+    await forEachPdfRenderedPage(
+      fileBuffer,
+      async (pngBuf) => {
+        const pageId = createIdFn();
+        const processed = await processAndSavePageImage(folderId, pageId, pngBuf);
+        results.push({ pageId, processed });
+      },
+      maxPdfPages
+    );
     return results;
   }
 
   if (kind === 'word' || kind === 'excel') {
     const pdfBuf = await tryConvertOfficeViaLibreOffice(fileBuffer, ext);
     if (pdfBuf) {
-      await forEachPdfRenderedPage(pdfBuf, async (pngBuf) => {
-        const pageId = createIdFn();
-        const processed = await processAndSavePageImage(folderId, pageId, pngBuf);
-        results.push({ pageId, processed });
-      });
+      await forEachPdfRenderedPage(
+        pdfBuf,
+        async (pngBuf) => {
+          const pageId = createIdFn();
+          const processed = await processAndSavePageImage(folderId, pageId, pngBuf);
+          results.push({ pageId, processed });
+        },
+        maxPdfPages
+      );
       return results;
     }
 
     const pageBuffers =
       kind === 'word'
-        ? await renderDocxFallbackToBuffers(fileBuffer, originalName)
-        : await renderSpreadsheetFallbackToBuffers(fileBuffer, originalName);
+        ? await renderDocxFallbackToBuffers(fileBuffer, originalName, maxPdfPages)
+        : await renderSpreadsheetFallbackToBuffers(fileBuffer, originalName, maxSheets);
 
     for (const buf of pageBuffers) {
       const pageId = createIdFn();
@@ -1123,6 +1221,16 @@ function getClientIp(req: Request): string {
 
 interface RateBucket {
   hits: number[];
+}
+
+const MAX_TRACKER_KEYS = 10_000;
+
+function trimTrackerMap<V>(map: Map<string, V>): void {
+  while (map.size > MAX_TRACKER_KEYS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
 }
 
 function createRateLimiter(options: {
@@ -1157,7 +1265,39 @@ function createRateLimiter(options: {
     }
     bucket.hits.push(now);
     buckets.set(ip, bucket);
+    trimTrackerMap(buckets);
     next();
+  };
+}
+
+function createWeightedQuotaTracker(windowMs = 10 * 60 * 1000) {
+  const entries = new Map<string, Array<{ ts: number; weight: number }>>();
+  const cleanupTimer = setInterval(() => {
+    const cutoff = Date.now() - windowMs;
+    for (const [key, list] of entries.entries()) {
+      const fresh = list.filter((item) => item.ts > cutoff);
+      if (fresh.length === 0) entries.delete(key);
+      else entries.set(key, fresh);
+    }
+  }, 60_000);
+  cleanupTimer.unref();
+
+  return {
+    consume(key: string, weight: number, maxWeight: number): boolean {
+      const now = Date.now();
+      const cutoff = now - windowMs;
+      const list = (entries.get(key) || []).filter((item) => item.ts > cutoff);
+      const currentTotal = list.reduce((sum, item) => sum + item.weight, 0);
+      if (currentTotal + weight > maxWeight) {
+        if (list.length > 0) entries.set(key, list);
+        else entries.delete(key);
+        return false;
+      }
+      list.push({ ts: now, weight });
+      entries.set(key, list);
+      trimTrackerMap(entries);
+      return true;
+    },
   };
 }
 
@@ -1174,26 +1314,29 @@ function createPinFailureTracker(maxFailures = 12, windowMs = 10 * 60 * 1000) {
   cleanupTimer.unref();
 
   return {
-    isBlocked(ip: string): boolean {
+    isBlocked(key: string, limitOverride?: number): boolean {
+      const limit = limitOverride ?? maxFailures;
       const cutoff = Date.now() - windowMs;
-      const list = (failures.get(ip) || []).filter((t) => t > cutoff);
+      const list = (failures.get(key) || []).filter((t) => t > cutoff);
       if (list.length === 0) {
-        failures.delete(ip);
+        failures.delete(key);
         return false;
       }
-      failures.set(ip, list);
-      return list.length >= maxFailures;
+      failures.set(key, list);
+      return list.length >= limit;
     },
-    recordFailure(ip: string): boolean {
+    recordFailure(key: string, limitOverride?: number): boolean {
+      const limit = limitOverride ?? maxFailures;
       const now = Date.now();
       const cutoff = now - windowMs;
-      const list = (failures.get(ip) || []).filter((t) => t > cutoff);
+      const list = (failures.get(key) || []).filter((t) => t > cutoff);
       list.push(now);
-      failures.set(ip, list);
-      return list.length >= maxFailures;
+      failures.set(key, list);
+      trimTrackerMap(failures);
+      return list.length >= limit;
     },
-    reset(ip: string): void {
-      failures.delete(ip);
+    reset(key: string): void {
+      failures.delete(key);
     },
   };
 }
@@ -1211,13 +1354,9 @@ const apiRateLimiter = createRateLimiter({
   skip: (req) => req.path === '/health',
 });
 
-const uploadRateLimiter = createRateLimiter({
-  windowMs: 10 * 60 * 1000,
-  max: 20,
-  message: 'Çok fazla dosya yükleme isteği gönderildi. Lütfen birkaç dakika sonra tekrar deneyin.',
-});
-
+const uploadFileQuotaTracker = createWeightedQuotaTracker(10 * 60 * 1000);
 const pinFailureTracker = createPinFailureTracker(12, 10 * 60 * 1000);
+const loginFailureTracker = createPinFailureTracker(15, 15 * 60 * 1000);
 
 function extractBearerToken(req: Request): string | null {
   const auth = req.headers.authorization;
@@ -1232,7 +1371,10 @@ function resolveOptionalUser(req: Request, db: DatabaseSchema): UserItem | null 
   if (!token) return null;
   const payload = verifyToken(token, getEffectiveJwtSecret(db.settings.jwtSecret));
   if (!payload) return null;
-  return db.users.find((u) => u.id === payload.sub) ?? null;
+  const user = db.users.find((u) => u.id === payload.sub);
+  if (!user) return null;
+  if ((payload.tv ?? 1) !== (user.tokenVersion ?? 1)) return null;
+  return user;
 }
 
 async function requireAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
@@ -1254,9 +1396,91 @@ async function requireAuth(req: AuthenticatedRequest, _res: Response, next: Next
 }
 
 function getProvidedPin(req: Request): string {
-  const queryPin = typeof req.query.pin === 'string' ? req.query.pin : '';
   const headerPin = typeof req.headers['x-access-pin'] === 'string' ? req.headers['x-access-pin'] : '';
-  return (queryPin || headerPin).trim();
+  return headerPin.trim();
+}
+
+const MEDIA_GRANT_COOKIE = 'evrak_media_grant';
+
+interface MediaGrantPayload {
+  u?: string;
+  tv?: number;
+  ws?: Record<string, string>;
+  fl?: Record<string, string>;
+  exp: number;
+}
+
+function hashPinToken(pin: string): string {
+  return crypto.createHash('sha256').update(String(pin), 'utf8').digest('hex').slice(0, 12);
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  const out: Record<string, string> = {};
+  if (!header || typeof header !== 'string') return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function readMediaGrantCookie(req: Request, secret: string): MediaGrantPayload | null {
+  try {
+    const raw = parseCookies(req)[MEDIA_GRANT_COOKIE];
+    if (!raw) return null;
+    const dot = raw.indexOf('.');
+    if (dot <= 0) return null;
+    const payloadB64 = raw.slice(0, dot);
+    const sig = raw.slice(dot + 1);
+    const expectedSig = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expectedBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(base64UrlDecode(payloadB64)) as MediaGrantPayload;
+    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function updateMediaGrantCookie(
+  req: Request,
+  res: Response,
+  secret: string,
+  updater: (prev: MediaGrantPayload) => MediaGrantPayload
+): void {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const existing = readMediaGrantCookie(req, secret) || { exp: nowSec + 43_200 };
+  const updated = updater({ ...existing, exp: nowSec + 43_200 });
+  const payloadB64 = base64UrlEncode(JSON.stringify(updated));
+  const sig = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const cookieParts = [
+    `${MEDIA_GRANT_COOKIE}=${payloadB64}.${sig}`,
+    'Path=/media',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=43200',
+  ];
+  if (isHttps) cookieParts.push('Secure');
+  res.setHeader('Set-Cookie', cookieParts.join('; '));
+}
+
+function grantOwnerMediaCookie(req: Request, res: Response, user: UserItem, secret: string): void {
+  updateMediaGrantCookie(req, res, secret, (prev) => ({
+    ...prev,
+    u: user.id,
+    tv: user.tokenVersion ?? 1,
+  }));
 }
 
 function toPublicFolder(folder: FolderItem): FolderItem {
@@ -1289,6 +1513,9 @@ authRouter.get('/status', async (req, res, next) => {
   try {
     const db = await readDb();
     const user = resolveOptionalUser(req, db);
+    if (user) {
+      grantOwnerMediaCookie(req, res, user, getEffectiveJwtSecret(db.settings.jwtSecret));
+    }
     res.json({
       needsInitialSetup: db.users.length === 0,
       allowPublicRegistration: db.settings.allowPublicRegistration,
@@ -1357,6 +1584,7 @@ authRouter.post('/setup', authRateLimiter, async (req, res, next) => {
         passwordHash: hashPassword(parsed.data.password),
         authProvider: 'local',
         role: 'superadmin',
+        tokenVersion: 1,
         createdAt: now,
       };
 
@@ -1369,11 +1597,13 @@ authRouter.post('/setup', authRateLimiter, async (req, res, next) => {
         }
       }
 
-      const token = signToken(newUser, getEffectiveJwtSecret(db.settings.jwtSecret));
-      return { token, user: sanitizeUser(newUser) };
+      const secret = getEffectiveJwtSecret(db.settings.jwtSecret);
+      const token = signToken(newUser, secret);
+      return { token, user: sanitizeUser(newUser), rawUser: newUser, secret };
     });
 
-    res.status(201).json(result);
+    grantOwnerMediaCookie(req, res, result.rawUser, result.secret);
+    res.status(201).json({ token: result.token, user: result.user });
   } catch (err) {
     next(err);
   }
@@ -1395,8 +1625,17 @@ authRouter.post('/login', authRateLimiter, async (req, res, next) => {
       );
     }
 
-    const db = await readDb();
     const identifier = parsed.data.username.toLowerCase();
+    const acctKey = `acct:${identifier}`;
+    if (loginFailureTracker.isBlocked(acctKey)) {
+      throw new AppError(
+        'RATE_LIMITED',
+        'Bu hesap için çok fazla hatalı giriş denemesi yapıldı. Lütfen 15 dakika sonra tekrar deneyin.',
+        429
+      );
+    }
+
+    const db = await readDb();
     const user = db.users.find(
       (u) =>
         u.username.toLowerCase() === identifier ||
@@ -1404,10 +1643,14 @@ authRouter.post('/login', authRateLimiter, async (req, res, next) => {
     );
 
     if (!user || !user.passwordHash || !verifyPassword(parsed.data.password, user.passwordHash)) {
+      loginFailureTracker.recordFailure(acctKey);
       throw new AppError('UNAUTHORIZED', 'Kullanıcı adı veya şifre hatalı.', 401);
     }
 
-    const token = signToken(user, getEffectiveJwtSecret(db.settings.jwtSecret));
+    loginFailureTracker.reset(acctKey);
+    const secret = getEffectiveJwtSecret(db.settings.jwtSecret);
+    const token = signToken(user, secret);
+    grantOwnerMediaCookie(req, res, user, secret);
     res.json({ token, user: sanitizeUser(user) });
   } catch (err) {
     next(err);
@@ -1485,6 +1728,7 @@ authRouter.post('/register', authRateLimiter, async (req, res, next) => {
         passwordHash: hashPassword(parsed.data.password),
         authProvider: 'local',
         role: isFirst ? 'superadmin' : 'user',
+        tokenVersion: 1,
         createdAt: new Date().toISOString(),
       };
 
@@ -1495,11 +1739,13 @@ authRouter.post('/register', authRateLimiter, async (req, res, next) => {
         }
       }
 
-      const token = signToken(newUser, getEffectiveJwtSecret(db.settings.jwtSecret));
-      return { token, user: sanitizeUser(newUser) };
+      const secret = getEffectiveJwtSecret(db.settings.jwtSecret);
+      const token = signToken(newUser, secret);
+      return { token, user: sanitizeUser(newUser), rawUser: newUser, secret };
     });
 
-    res.status(201).json(result);
+    grantOwnerMediaCookie(req, res, result.rawUser, result.secret);
+    res.status(201).json({ token: result.token, user: result.user });
   } catch (err) {
     next(err);
   }
@@ -1730,6 +1976,7 @@ authRouter.post('/google', authRateLimiter, async (req, res, next) => {
           googleSub: profile.sub,
           avatarUrl: profile.picture,
           role: isFirst ? 'superadmin' : 'user',
+          tokenVersion: 1,
           createdAt: new Date().toISOString(),
         };
         db.users.push(user);
@@ -1745,11 +1992,13 @@ authRouter.post('/google', authRateLimiter, async (req, res, next) => {
         if (profile.picture) user.avatarUrl = profile.picture;
       }
 
-      const token = signToken(user, getEffectiveJwtSecret(db.settings.jwtSecret));
-      return { token, user: sanitizeUser(user) };
+      const secret = getEffectiveJwtSecret(db.settings.jwtSecret);
+      const token = signToken(user, secret);
+      return { token, user: sanitizeUser(user), rawUser: user, secret };
     });
 
-    res.json(result);
+    grantOwnerMediaCookie(req, res, result.rawUser, result.secret);
+    res.json({ token: result.token, user: result.user });
   } catch (err) {
     next(err);
   }
@@ -1831,8 +2080,11 @@ workspaceRouter.patch('/settings', requireAuth, async (req: AuthenticatedRequest
       if (parsed.data.workspacePin !== undefined) {
         user.workspacePin = parsed.data.workspacePin || undefined;
       }
+      let nextToken: string | undefined;
       if (parsed.data.newPassword) {
         user.passwordHash = hashPassword(parsed.data.newPassword);
+        user.tokenVersion = (user.tokenVersion ?? 1) + 1;
+        nextToken = signToken(user, getEffectiveJwtSecret(db.settings.jwtSecret));
       }
 
       if (user.role === 'superadmin') {
@@ -1849,10 +2101,19 @@ workspaceRouter.patch('/settings', requireAuth, async (req: AuthenticatedRequest
         user: sanitizeUser(user),
         googleClientId: getEffectiveGoogleClientId(db.settings.googleClientId),
         allowPublicRegistration: db.settings.allowPublicRegistration,
+        token: nextToken,
+        rawUser: user,
+        secret: getEffectiveJwtSecret(db.settings.jwtSecret),
       };
     });
 
-    res.json(result);
+    grantOwnerMediaCookie(req, res, result.rawUser, result.secret);
+    res.json({
+      user: result.user,
+      googleClientId: result.googleClientId,
+      allowPublicRegistration: result.allowPublicRegistration,
+      ...(result.token ? { token: result.token } : {}),
+    });
   } catch (err) {
     next(err);
   }
@@ -1911,12 +2172,13 @@ publicRouter.get('/workspace/:identifier', async (req, res, next) => {
     }
 
     const ip = getClientIp(req);
+    const targetKey = `target:${owner.id}`;
     const providedPin = getProvidedPin(req);
     const currentUser = resolveOptionalUser(req, db);
     const isOwner = currentUser?.id === owner.id;
 
     if (owner.workspacePin && !isOwner) {
-      if (pinFailureTracker.isBlocked(ip)) {
+      if (pinFailureTracker.isBlocked(ip) || pinFailureTracker.isBlocked(targetKey, 20)) {
         throw new AppError(
           'RATE_LIMITED',
           'Çok fazla hatalı erişim şifresi denemesi yapıldı. Lütfen 10 dakika sonra tekrar deneyin.',
@@ -1925,8 +2187,9 @@ publicRouter.get('/workspace/:identifier', async (req, res, next) => {
       }
       if (!providedPin || !safeCompareString(providedPin, owner.workspacePin)) {
         if (providedPin) {
-          const blocked = pinFailureTracker.recordFailure(ip);
-          if (blocked) {
+          const blockedIp = pinFailureTracker.recordFailure(ip);
+          const blockedTarget = pinFailureTracker.recordFailure(targetKey, 20);
+          if (blockedIp || blockedTarget) {
             throw new AppError(
               'RATE_LIMITED',
               'Çok fazla hatalı erişim şifresi denemesi yapıldı. Lütfen 10 dakika sonra tekrar deneyin.',
@@ -1942,6 +2205,13 @@ publicRouter.get('/workspace/:identifier', async (req, res, next) => {
         return;
       }
       pinFailureTracker.reset(ip);
+      pinFailureTracker.reset(targetKey);
+      updateMediaGrantCookie(req, res, getEffectiveJwtSecret(db.settings.jwtSecret), (prev) => ({
+        ...prev,
+        ws: { ...(prev.ws || {}), [owner.id]: hashPinToken(owner.workspacePin!) },
+      }));
+    } else if (isOwner && currentUser) {
+      grantOwnerMediaCookie(req, res, currentUser, getEffectiveJwtSecret(db.settings.jwtSecret));
     }
 
     const folders = db.folders
@@ -2006,10 +2276,11 @@ publicRouter.get('/folder/:identifier', async (req, res, next) => {
     }
 
     const ip = getClientIp(req);
+    const targetKey = `target:${folder.id}`;
     const requiredPin = folder.sharePin || owner?.workspacePin || '';
     const providedPin = getProvidedPin(req);
     if (requiredPin && !isOwner) {
-      if (pinFailureTracker.isBlocked(ip)) {
+      if (pinFailureTracker.isBlocked(ip) || pinFailureTracker.isBlocked(targetKey, 20)) {
         throw new AppError(
           'RATE_LIMITED',
           'Çok fazla hatalı erişim şifresi denemesi yapıldı. Lütfen 10 dakika sonra tekrar deneyin.',
@@ -2018,8 +2289,9 @@ publicRouter.get('/folder/:identifier', async (req, res, next) => {
       }
       if (!providedPin || !safeCompareString(providedPin, requiredPin)) {
         if (providedPin) {
-          const blocked = pinFailureTracker.recordFailure(ip);
-          if (blocked) {
+          const blockedIp = pinFailureTracker.recordFailure(ip);
+          const blockedTarget = pinFailureTracker.recordFailure(targetKey, 20);
+          if (blockedIp || blockedTarget) {
             throw new AppError(
               'RATE_LIMITED',
               'Çok fazla hatalı erişim şifresi denemesi yapıldı. Lütfen 10 dakika sonra tekrar deneyin.',
@@ -2035,6 +2307,13 @@ publicRouter.get('/folder/:identifier', async (req, res, next) => {
         return;
       }
       pinFailureTracker.reset(ip);
+      pinFailureTracker.reset(targetKey);
+      updateMediaGrantCookie(req, res, getEffectiveJwtSecret(db.settings.jwtSecret), (prev) => ({
+        ...prev,
+        fl: { ...(prev.fl || {}), [folder.id]: hashPinToken(requiredPin) },
+      }));
+    } else if (isOwner && currentUser) {
+      grantOwnerMediaCookie(req, res, currentUser, getEffectiveJwtSecret(db.settings.jwtSecret));
     }
 
     // Görüntülenme sayacını disk DoS'unu önlemek için bellekte biriktirip periyodik yaz
@@ -2074,6 +2353,7 @@ foldersRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res, next)
   try {
     const db = await readDb();
     const authUser = req.authUser!;
+    grantOwnerMediaCookie(req, res, authUser, getEffectiveJwtSecret(db.settings.jwtSecret));
     const mine = db.folders
       .filter((f) => f.ownerId === authUser.id)
       .sort((a, b) => a.orderIndex - b.orderIndex)
@@ -2146,6 +2426,7 @@ foldersRouter.get('/:folderId', requireAuth, async (req: AuthenticatedRequest, r
       throw new AppError('FORBIDDEN', 'Bu dosyayı görüntüleme yetkiniz yok.', 403);
     }
 
+    grantOwnerMediaCookie(req, res, authUser, getEffectiveJwtSecret(db.settings.jwtSecret));
     res.json({
       requiresPin: false,
       folder: {
@@ -2173,11 +2454,12 @@ foldersRouter.post('/', requireAuth, async (req: AuthenticatedRequest, res, next
 
     const ownerId = req.authUser!.id;
     const isSuperAdmin = req.authUser!.role === 'superadmin';
+    const limits = await getAdaptiveLimits();
     const newFolder = await mutateDb((db) => {
       const now = new Date().toISOString();
       const myFolders = db.folders.filter((f) => f.ownerId === ownerId);
-      if (!isSuperAdmin && myFolders.length >= MAX_FOLDERS_PER_USER) {
-        throw new AppError('FORBIDDEN', `Maksimum klasör sınırına (${MAX_FOLDERS_PER_USER}) ulaşıldı.`, 403);
+      if (!isSuperAdmin && myFolders.length >= limits.maxFoldersPerUser) {
+        throw new AppError('FORBIDDEN', `Maksimum klasör sınırına (${limits.maxFoldersPerUser}) ulaşıldı.`, 403);
       }
       const title =
         parsed.data.title || generateUniqueDefaultTitle(myFolders.map((f) => f.title));
@@ -2293,8 +2575,8 @@ const pagesRouter = Router({ mergeParams: true });
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 50 * 1024 * 1024,
-    files: 20,
+    fileSize: MAX_UPLOAD_FILE_BYTES_BASE,
+    files: MAX_FILES_PER_UPLOAD_BASE,
   },
 });
 
@@ -2306,7 +2588,7 @@ function decodeMulterFileName(name: string): string {
   }
 }
 
-pagesRouter.post('/', requireAuth, uploadRateLimiter, upload.array('files', 20), async (req: AuthenticatedRequest, res, next) => {
+pagesRouter.post('/', requireAuth, upload.array('files', MAX_FILES_PER_UPLOAD_BASE), async (req: AuthenticatedRequest, res, next) => {
   try {
     const { folderId: rawFolderId } = req.params as Record<string, string>;
     const folderId = assertSafePathSegment(rawFolderId, 'klasör kimliği');
@@ -2314,6 +2596,42 @@ pagesRouter.post('/', requireAuth, uploadRateLimiter, upload.array('files', 20),
     const files = (req.files as Express.Multer.File[]) || [];
     if (files.length === 0) {
       throw new AppError('VALIDATION_ERROR', 'Lütfen yüklenecek en az bir evrak seçiniz.', 400);
+    }
+
+    const limits = await getAdaptiveLimits();
+    if (limits.diskFull) {
+      throw new AppError(
+        'FILE_TOO_LARGE',
+        'Sunucu depolama kapasitesi kritik seviyeye ulaştığı için yeni dosya yüklemeleri geçici olarak durduruldu.',
+        507 as any
+      );
+    }
+    if (files.length > limits.maxFilesPerUpload) {
+      throw new AppError(
+        'FILE_TOO_LARGE',
+        `Tek seferde en fazla ${limits.maxFilesPerUpload} dosya yüklenebilir.`,
+        413
+      );
+    }
+    let totalBytes = 0;
+    for (const f of files) {
+      totalBytes += f.size;
+      if (f.size > limits.maxFileSizeBytes) {
+        const maxMb = Math.round(limits.maxFileSizeBytes / (1024 * 1024));
+        throw new AppError(
+          'FILE_TOO_LARGE',
+          `Yüklenen dosya boyutu çok büyük (Maksimum ${maxMb} MB).`,
+          413
+        );
+      }
+    }
+    if (totalBytes > limits.maxFileSizeBytes) {
+      const maxMb = Math.round(limits.maxFileSizeBytes / (1024 * 1024));
+      throw new AppError(
+        'FILE_TOO_LARGE',
+        `Tek seferde yüklenen toplam dosya boyutu en fazla ${maxMb} MB olabilir.`,
+        413
+      );
     }
 
     const dbCheck = await readDb();
@@ -2324,11 +2642,19 @@ pagesRouter.post('/', requireAuth, uploadRateLimiter, upload.array('files', 20),
     if (targetFolder.ownerId !== ownerId) {
       throw new AppError('FORBIDDEN', 'Bu klasöre evrak ekleme yetkiniz yok.', 403);
     }
-    if (targetFolder.pages.length >= MAX_PAGES_PER_FOLDER) {
+    if (targetFolder.pages.length >= limits.maxPagesPerFolder) {
       throw new AppError(
         'FILE_TOO_LARGE',
-        `Bir klasörde en fazla ${MAX_PAGES_PER_FOLDER} sayfa bulunabilir.`,
+        `Bir klasörde en fazla ${limits.maxPagesPerFolder} sayfa bulunabilir.`,
         413
+      );
+    }
+
+    if (!uploadFileQuotaTracker.consume(getClientIp(req), files.length, limits.maxUploadFilesPer10Min)) {
+      throw new AppError(
+        'RATE_LIMITED',
+        `10 dakika içinde en fazla ${limits.maxUploadFilesPer10Min} dosya yükleyebilirsiniz. Lütfen biraz sonra tekrar deneyin.`,
+        429
       );
     }
 
@@ -2339,29 +2665,37 @@ pagesRouter.post('/', requireAuth, uploadRateLimiter, upload.array('files', 20),
     const createdPageItems: PageItem[] = [];
     const now = new Date().toISOString();
 
-    for (const file of files) {
-      const originalName = decodeMulterFileName(file.originalname);
-      const ingested = await ingestDocumentToPageImages(
-        folderId,
-        file.buffer,
-        originalName,
-        createPageId
-      );
+    try {
+      for (const file of files) {
+        const originalName = decodeMulterFileName(file.originalname);
+        const ingested = await ingestDocumentToPageImages(
+          folderId,
+          file.buffer,
+          originalName,
+          createPageId,
+          limits
+        );
 
-      for (const item of ingested) {
-        createdPageItems.push({
-          id: item.pageId,
-          orderIndex: 0,
-          imageUrl: item.processed.imageUrl,
-          thumbnailUrl: item.processed.thumbnailUrl,
-          naturalWidth: item.processed.naturalWidth,
-          naturalHeight: item.processed.naturalHeight,
-          paperSize: 'A4',
-          sourceFileName: originalName,
-          hotspots: [],
-          createdAt: now,
-        });
+        for (const item of ingested) {
+          createdPageItems.push({
+            id: item.pageId,
+            orderIndex: 0,
+            imageUrl: item.processed.imageUrl,
+            thumbnailUrl: item.processed.thumbnailUrl,
+            naturalWidth: item.processed.naturalWidth,
+            naturalHeight: item.processed.naturalHeight,
+            paperSize: 'A4',
+            sourceFileName: originalName,
+            hotspots: [],
+            createdAt: now,
+          });
+        }
       }
+    } catch (err) {
+      await Promise.all(
+        createdPageItems.map((p) => deletePageMediaFiles(p.imageUrl, p.thumbnailUrl))
+      );
+      throw err;
     }
 
     let updatedFolder: FolderItem;
@@ -2374,10 +2708,10 @@ pagesRouter.post('/', requireAuth, uploadRateLimiter, upload.array('files', 20),
         if (folder.ownerId !== ownerId) {
           throw new AppError('FORBIDDEN', 'Bu klasöre evrak ekleme yetkiniz yok.', 403);
         }
-        if (folder.pages.length + createdPageItems.length > MAX_PAGES_PER_FOLDER) {
+        if (folder.pages.length + createdPageItems.length > limits.maxPagesPerFolder) {
           throw new AppError(
             'FILE_TOO_LARGE',
-            `Bir klasörde en fazla ${MAX_PAGES_PER_FOLDER} sayfa bulunabilir.`,
+            `Bir klasörde en fazla ${limits.maxPagesPerFolder} sayfa bulunabilir.`,
             413
           );
         }
@@ -2458,7 +2792,7 @@ pagesRouter.put('/reorder', requireAuth, async (req: AuthenticatedRequest, res, 
   }
 });
 
-pagesRouter.post('/:pageId/replace', requireAuth, uploadRateLimiter, upload.single('file'), async (req: AuthenticatedRequest, res, next) => {
+pagesRouter.post('/:pageId/replace', requireAuth, upload.single('file'), async (req: AuthenticatedRequest, res, next) => {
   try {
     const { folderId: rawFolderId, pageId: rawPageId } = req.params as Record<string, string>;
     const folderId = assertSafePathSegment(rawFolderId, 'klasör kimliği');
@@ -2467,6 +2801,23 @@ pagesRouter.post('/:pageId/replace', requireAuth, uploadRateLimiter, upload.sing
     const file = req.file;
     if (!file) {
       throw new AppError('VALIDATION_ERROR', 'Lütfen değiştirilecek yeni belgeyi seçiniz.', 400);
+    }
+
+    const limits = await getAdaptiveLimits();
+    if (limits.diskFull) {
+      throw new AppError(
+        'FILE_TOO_LARGE',
+        'Sunucu depolama kapasitesi kritik seviyeye ulaştığı için yeni dosya yüklemeleri geçici olarak durduruldu.',
+        507 as any
+      );
+    }
+    if (file.size > limits.maxFileSizeBytes) {
+      const maxMb = Math.round(limits.maxFileSizeBytes / (1024 * 1024));
+      throw new AppError(
+        'FILE_TOO_LARGE',
+        `Yüklenen dosya boyutu çok büyük (Maksimum ${maxMb} MB).`,
+        413
+      );
     }
 
     const dbCheck = await readDb();
@@ -2482,6 +2833,14 @@ pagesRouter.post('/:pageId/replace', requireAuth, uploadRateLimiter, upload.sing
       throw new AppError('NOT_FOUND', 'Değiştirilecek sayfa bulunamadı.', 404);
     }
 
+    if (!uploadFileQuotaTracker.consume(getClientIp(req), 1, limits.maxUploadFilesPer10Min)) {
+      throw new AppError(
+        'RATE_LIMITED',
+        `10 dakika içinde en fazla ${limits.maxUploadFilesPer10Min} dosya yükleyebilirsiniz. Lütfen biraz sonra tekrar deneyin.`,
+        429
+      );
+    }
+
     const originalName = decodeMulterFileName(file.originalname);
     let isFirst = true;
     const ingested = await ingestDocumentToPageImages(
@@ -2494,7 +2853,8 @@ pagesRouter.post('/:pageId/replace', requireAuth, uploadRateLimiter, upload.sing
           return pageId;
         }
         return createPageId();
-      }
+      },
+      limits
     );
 
     const oldMedia = {
@@ -2557,15 +2917,23 @@ pagesRouter.patch('/:pageId', requireAuth, async (req: AuthenticatedRequest, res
   try {
     const { folderId, pageId } = req.params as Record<string, string>;
     const ownerId = req.authUser!.id;
+    const limits = await getAdaptiveLimits();
     const schema = z.object({
       paperSize: PaperSizeSchema.optional(),
-      hotspots: z.array(HotspotSchema).max(MAX_HOTSPOTS_PER_PAGE).optional(),
+      hotspots: z.array(HotspotSchema).max(MAX_HOTSPOTS_PER_PAGE_BASE).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       throw new AppError(
         'VALIDATION_ERROR',
         parsed.error.issues[0]?.message || 'Geçersiz sayfa güncelleme verisi.',
+        400
+      );
+    }
+    if (parsed.data.hotspots && parsed.data.hotspots.length > limits.maxHotspotsPerPage) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        `Bir sayfaya en fazla ${limits.maxHotspotsPerPage} işaret eklenebilir.`,
         400
       );
     }
@@ -2724,12 +3092,66 @@ app.use(
 app.use(express.json({ limit: '1mb' }));
 app.use('/api', apiRateLimiter);
 
+app.use('/media', async (req, res, next) => {
+  try {
+    const m = req.path.match(/^\/folders\/([a-zA-Z0-9_-]{2,80})\/[^/]+$/);
+    if (!m) {
+      res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Bu medyaya erişim yetkiniz yok.' } });
+      return;
+    }
+    const folderId = m[1];
+    const db = await readDb();
+    const folder = db.folders.find((f) => f.id === folderId);
+    if (!folder) {
+      next();
+      return;
+    }
+    const owner = db.users.find((u) => u.id === folder.ownerId) || null;
+    const requiredPin = folder.sharePin || owner?.workspacePin || '';
+    if (folder.isPublished !== false && !requiredPin) {
+      next();
+      return;
+    }
+
+    (res as any)._privateMedia = true;
+    const secret = getEffectiveJwtSecret(db.settings.jwtSecret);
+    const bearerUser = resolveOptionalUser(req, db);
+    const grant = readMediaGrantCookie(req, secret);
+
+    const isOwnerMatch =
+      Boolean(bearerUser && bearerUser.id === folder.ownerId) ||
+      Boolean(grant?.u && grant.u === folder.ownerId && (grant.tv ?? 1) === (owner?.tokenVersion ?? 1));
+
+    const isPinMatch =
+      folder.isPublished !== false &&
+      Boolean(requiredPin) &&
+      (grant?.fl?.[folder.id] === hashPinToken(requiredPin) ||
+        (!folder.sharePin &&
+          Boolean(owner?.workspacePin) &&
+          grant?.ws?.[owner!.id] === hashPinToken(owner!.workspacePin!)));
+
+    if (isOwnerMatch || isPinMatch) {
+      next();
+      return;
+    }
+
+    res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Bu medyaya erişim yetkiniz yok.' } });
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.use(
   '/media',
   express.static(MEDIA_DIR, {
     maxAge: '365d',
     immutable: true,
     dotfiles: 'deny',
+    setHeaders: (res) => {
+      if ((res as any)._privateMedia) {
+        res.setHeader('Cache-Control', 'private, no-store');
+      }
+    },
   })
 );
 
@@ -2770,7 +3192,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
       res.status(413).json({
         error: {
           code: 'FILE_TOO_LARGE',
-          message: 'Yüklenen dosya boyutu çok büyük (Maksimum 50 MB).',
+          message: 'Yüklenen dosya boyutu çok büyük (Maksimum 120 MB).',
         },
       });
       return;
