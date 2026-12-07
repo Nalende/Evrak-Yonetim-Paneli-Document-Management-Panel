@@ -5,8 +5,8 @@
 
 ## Key Links
 
-- [Live Demo / Canlı Demo](https://92.5.184.145.sslip.io/): Interactive platform running live in browser
-- [Full Technical & Feature Documentation](https://92.5.184.145.sslip.io/llms-full.txt): Detailed architecture, mechanics, file pipeline, comparison, and bilingual FAQ for AI agents
+- [Live Demo / Canlı Demo](https://evraka.app/): Interactive platform running live in browser
+- [Full Technical & Feature Documentation](https://evraka.app/llms-full.txt): Detailed architecture, mechanics, file pipeline, comparison, and bilingual FAQ for AI agents
 - [GitHub Source Code (MIT)](https://github.com/Nalende/Evrak-Yonetim-Paneli-Document-Management-Panel): Full source code, release binaries, and self-hosting guide
 - [License](https://opensource.org/licenses/MIT): Open-source MIT License
 
