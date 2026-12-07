@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://92.5.184.145.sslip.io"><strong>🌐 Live Demo / Canlı Demo: https://92.5.184.145.sslip.io</strong></a>
+  <a href="https://evraka.app"><strong>🌐 Live Demo / Canlı Demo: https://evraka.app</strong></a>
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 
 Try the live platform directly in your browser without installing anything:
 
-👉 **[https://92.5.184.145.sslip.io](https://92.5.184.145.sslip.io)**
+👉 **[https://evraka.app](https://evraka.app)**
 
 ---
 
@@ -126,7 +126,7 @@ This project is open source under the **MIT License**. See [LICENSE](./LICENSE) 
 
 Kurulum yapmadan doğrudan tarayıcınızdan canlı sistemi inceleyebilir ve deneyebilirsiniz:
 
-👉 **[https://92.5.184.145.sslip.io](https://92.5.184.145.sslip.io)**
+👉 **[https://evraka.app](https://evraka.app)**
 
 ---
 
