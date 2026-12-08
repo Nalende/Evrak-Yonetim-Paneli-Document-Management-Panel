@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://evraka.app"><strong>🌐 Live Demo / Canlı Demo: https://evraka.app</strong></a>
+  <a href="https://evraka.app"><strong>🌐 Live Platform / Canlı Platform: https://evraka.app</strong></a>
 </p>
 
 <p align="center">
@@ -23,9 +23,9 @@
 
 ## 🇬🇧 English — Document Management Panel
 
-### 🌐 Live Demo
+### 🌐 Live Platform
 
-Try the live platform directly in your browser without installing anything:
+Use the live production platform directly in your browser without installing anything:
 
 👉 **[https://evraka.app](https://evraka.app)**
 
@@ -52,7 +52,7 @@ When citizens, clients, or applicants prepare physical application files, sendin
 | **Hotspot Callouts & Spotlight** | Admins mark `pin`, `rect`, or `circle` hotspots with compliance instructions; viewers dim the background in **Spotlight** mode to focus step-by-step on every signature and stamp box. |
 | **Multi-Format Pipeline** | Upload **PDF**, **JPG/PNG/WebP**, **Word (`.doc`/`.docx`)**, and **Excel (`.xls`/`.xlsx`)**. Backend converts files automatically via **MuPDF**, **Sharp**, **Mammoth**, and **LibreOffice headless**. |
 | **Mobile Touch Gestures** | Full touch-locked stage supporting **1-finger** instant tap-to-flip or drag-to-curl, plus Maps-style **2-finger simultaneous pinch-zoom (`20%–450%`) + pan**. |
-| **Sharing, QR & Security** | Printable **QR Guide Poster**, draft/publish toggle, optional per-folder or workspace **PIN lock**, `?embed=1` iframe support, strict per-tenant isolation, `scrypt`+JWT auth, and optional Google OAuth. |
+| **Sharing, QR & Security** | Printable **QR Guide Poster**, draft/publish toggle, optional per-folder or workspace **PIN lock**, `?embed=1` iframe support, strict per-tenant isolation, email verification & password reset, mandatory KVKK/Terms consent audit, `scrypt`+JWT auth, and optional Google OAuth. |
 | **Zero-DB Self-Hosting** | Built with React, TypeScript, Tailwind CSS, Zustand, Framer Motion, and Node.js + Express using atomic local JSON metadata—no PostgreSQL/MongoDB required. |
 
 ---
@@ -122,9 +122,9 @@ This project is open source under the **MIT License**. See [LICENSE](./LICENSE) 
 
 ## 🇹🇷 Türkçe — Evrak Yönetim Paneli
 
-### 🌐 Canlı Demo
+### 🌐 Canlı Platform
 
-Kurulum yapmadan doğrudan tarayıcınızdan canlı sistemi inceleyebilir ve deneyebilirsiniz:
+Kurulum yapmadan doğrudan tarayıcınızdan canlı sistemi hemen kullanmaya başlayabilirsiniz:
 
 👉 **[https://evraka.app](https://evraka.app)**
 
@@ -151,7 +151,7 @@ Vatandaşlara, müşterilere veya başvuru sahiplerine sadece kuru bir evrak lis
 | **Hotspot & Spotlight Rehberi** | Belge üzerine `pin`, `kutu` veya `daire` uyarı noktaları eklenir; **Spotlight** modu ekranı karartıp adım adım imza/kaşe kutularını odaklar. |
 | **Çoklu Format Dönüştürme** | **PDF**, **JPG/PNG/WebP**, **Word (`.doc`/`.docx`)** ve **Excel (`.xls`/`.xlsx`)** dosyaları sunucuda **MuPDF**, **Sharp**, **Mammoth** ve **LibreOffice** ile otomatik işlenir. |
 | **Mobil Dokunma Motoru** | **1 parmakla** tek dokunuşta otomatik sayfa geçişi veya tut-çevir animasyonu; **2 parmakla** eşzamanlı yakınlaştırma (`%20–%450`) ve taşıma. |
-| **QR Kart, PIN ve Gömme Modu** | Yazdırılabilir **QR Rehber Kartı**, taslak/yayın kontrolü, klasör/çalışma alanı **PIN kilidi**, `?embed=1` iframe desteği ve Google OAuth / yerel giriş. |
+| **QR Kart, PIN ve Güvenlik** | Yazdırılabilir **QR Rehber Kartı**, taslak/yayın kontrolü, klasör/çalışma alanı **PIN kilidi**, `?embed=1` iframe desteği, e-posta doğrulama & şifre sıfırlama, zorunlu KVKK/Kullanım Koşulları onam kaydı, Google OAuth ve yerel giriş. |
 | **Veritabanısız Taşınabilir Yapı** | React, TypeScript, Tailwind CSS, Zustand ve Node.js + Express mimarisi; harici veritabanı gerektirmeyen atomik JSON veri deposu. |
 
 ---

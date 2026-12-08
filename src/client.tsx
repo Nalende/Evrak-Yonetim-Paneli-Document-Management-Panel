@@ -149,6 +149,21 @@ export interface FolderItem {
   pages: PageItem[];
 }
 
+export interface LegalConsentRecord {
+  accepted: boolean;
+  acceptedAt: string;
+  acceptedAtTr: string;
+  termsVersion: string;
+  kvkkVersion: string;
+  termsSha256: string;
+  kvkkSha256: string;
+  ipAddress: string;
+  userAgent: string;
+  acceptLanguage?: string;
+  authMethod: 'email' | 'google' | 'setup';
+  macAddressNote: 'unavailable_over_http_l2';
+}
+
 export interface AuthUser {
   id: string;
   username: string;
@@ -161,6 +176,9 @@ export interface AuthUser {
   workspacePin?: string;
   authProvider: 'local' | 'google';
   hasPassword?: boolean;
+  emailVerified?: boolean;
+  legalConsent?: LegalConsentRecord;
+  needsLegalConsent?: boolean;
   avatarUrl?: string;
   role: 'superadmin' | 'user';
   createdAt: string;
@@ -196,7 +214,17 @@ export function extractCleanGoogleClientId(raw?: string): string {
 
 export function isSafeAvatarUrl(url?: string): boolean {
   if (!url || typeof url !== 'string') return false;
-  return url.startsWith('https://') || url.startsWith('/media/');
+  if (url.startsWith('/media/')) return true;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      parsed.protocol === 'https:' &&
+      (host.endsWith('.googleusercontent.com') || host.endsWith('.ggpht.com'))
+    );
+  } catch {
+    return false;
+  }
 }
 
 export const FOLDER_DIMENSIONS = {
@@ -442,11 +470,15 @@ function generateQrMatrix(text: string): boolean[][] {
     if (!isFunc[i][6]) setFunc(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
+  // Alignment patterns (skip only the three finder areas, not timing patterns at row/col 6)
   const alignCoords = spec.align;
   for (const ar of alignCoords) {
     for (const ac of alignCoords) {
-      if (isFunc[ar][ac]) continue;
+      const inFinder =
+        (ar <= 8 && ac <= 8) ||
+        (ar <= 8 && ac >= size - 8) ||
+        (ar >= size - 8 && ac <= 8);
+      if (inFinder) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const isDark = Math.abs(dr) === 2 || Math.abs(dc) === 2 || (dr === 0 && dc === 0);
@@ -517,16 +549,21 @@ function generateQrMatrix(text: string): boolean[][] {
       row.map((val, c) => (!isFunc[r][c] && maskFns[m](r, c) ? !val : val))
     );
 
-    // Format bits for Level M (00) + mask (3 bits)
+    // Format bits for Level M (00) + mask (3 bits): MSB (bit 14) -> LSB (bit 0)
     const fmt = computeBchFormat((0b00 << 3) | m);
-    for (let i = 0; i < 6; i++) grid[8][i] = ((fmt >> i) & 1) === 1;
-    grid[8][7] = ((fmt >> 6) & 1) === 1;
-    grid[8][8] = ((fmt >> 7) & 1) === 1;
-    grid[7][8] = ((fmt >> 8) & 1) === 1;
-    for (let i = 9; i < 15; i++) grid[14 - i][8] = ((fmt >> i) & 1) === 1;
+    const fmtBit = (idx: number) => ((fmt >> (14 - idx)) & 1) === 1;
 
-    for (let i = 0; i < 8; i++) grid[size - 1 - i][8] = ((fmt >> i) & 1) === 1;
-    for (let i = 8; i < 15; i++) grid[8][size - 15 + i] = ((fmt >> i) & 1) === 1;
+    // Copy 1 (around top-left finder)
+    for (let i = 0; i < 6; i++) grid[8][i] = fmtBit(i);
+    grid[8][7] = fmtBit(6);
+    grid[8][8] = fmtBit(7);
+    grid[7][8] = fmtBit(8);
+    for (let i = 9; i < 15; i++) grid[14 - i][8] = fmtBit(i);
+
+    // Copy 2 (bottom-left col 8 & top-right row 8; preserve mandatory Dark Module at [size-8][8])
+    for (let i = 0; i < 7; i++) grid[size - 1 - i][8] = fmtBit(i);
+    grid[size - 8][8] = true;
+    for (let i = 7; i < 15; i++) grid[8][size - 15 + i] = fmtBit(i);
 
     // Penalty score
     let score = 0;
@@ -611,7 +648,7 @@ export const QrCodeSvg: React.FC<{ value: string; size?: number; className?: str
       xmlns="http://www.w3.org/2000/svg"
     >
       <rect width={total} height={total} fill="#ffffff" />
-      <path d={rects.join('')} fill="#0f172a" />
+      <path d={rects.join('')} fill="#000000" />
     </svg>
   );
 };
@@ -682,25 +719,29 @@ function renderQrPosterDataUrl(
   const qrX = (canvas.width - qrSize) / 2;
   const qrY = 395;
 
-  ctx.strokeStyle = '#cbd5e1';
-  ctx.lineWidth = 4;
+  ctx.fillStyle = '#ffffff';
   ctx.beginPath();
   ctx.roundRect(qrX - 24, qrY - 24, qrSize + 48, qrSize + 48, 24);
+  ctx.fill();
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 4;
   ctx.stroke();
 
   const n = matrix.length;
   const quiet = 4;
   const total = n + quiet * 2;
-  const cell = qrSize / total;
-  ctx.fillStyle = '#0f172a';
+  const cell = Math.max(1, Math.floor(qrSize / total));
+  const qrOriginX = Math.floor(qrX + (qrSize - total * cell) / 2);
+  const qrOriginY = Math.floor(qrY + (qrSize - total * cell) / 2);
+  ctx.fillStyle = '#000000';
   for (let r = 0; r < n; r++) {
     for (let c = 0; c < n; c++) {
       if (matrix[r][c]) {
         ctx.fillRect(
-          Math.floor(qrX + (c + quiet) * cell),
-          Math.floor(qrY + (r + quiet) * cell),
-          Math.ceil(cell),
-          Math.ceil(cell)
+          qrOriginX + (c + quiet) * cell,
+          qrOriginY + (r + quiet) * cell,
+          cell,
+          cell
         );
       }
     }
@@ -776,15 +817,57 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { ...init, headers });
   if (!res.ok) {
     let errMsg = `İstek başarısız (${res.status})`;
+    let errCode: string | undefined;
     try {
       const data = await res.json();
       if (data?.error?.message) errMsg = data.error.message;
+      if (data?.error?.code) errCode = data.error.code;
     } catch {
       // ignore
     }
-    throw new Error(errMsg);
+    const err = new Error(errMsg) as Error & { code?: string; status?: number };
+    err.code = errCode;
+    err.status = res.status;
+    throw err;
   }
   return res.json() as Promise<T>;
+}
+
+export interface LegalDocsResponse {
+  termsVersion: string;
+  kvkkVersion: string;
+  termsSha256: string;
+  kvkkSha256: string;
+  termsText: string;
+  kvkkText: string;
+  emailConfigured: boolean;
+}
+
+export interface LegalConsentUserSummary {
+  id: string;
+  username: string;
+  email: string | null;
+  displayName: string;
+  authProvider: 'local' | 'google';
+  role: 'superadmin' | 'user';
+  emailVerified: boolean;
+  createdAt: string;
+  legalConsent: LegalConsentRecord | null;
+}
+
+export interface LegalConsentsAdminResponse {
+  termsVersion: string;
+  kvkkVersion: string;
+  termsSha256: string;
+  kvkkSha256: string;
+  users: LegalConsentUserSummary[];
+  auditEvents: Array<Record<string, unknown>>;
+}
+
+export interface RegisterEmailResponse {
+  requiresEmailVerification: boolean;
+  email: string;
+  message: string;
 }
 
 export interface AuthStatusResponse {
@@ -816,6 +899,9 @@ export const apiClient = {
   async getAuthStatus(): Promise<AuthStatusResponse> {
     return requestJson<AuthStatusResponse>('/api/auth/status');
   },
+  async getLegalDocs(): Promise<LegalDocsResponse> {
+    return requestJson<LegalDocsResponse>('/api/auth/legal');
+  },
   async setupInitialAdmin(payload: {
     username: string;
     password: string;
@@ -836,28 +922,100 @@ export const apiClient = {
       body: JSON.stringify(payload),
     });
   },
-  async register(payload: {
+  async registerEmail(payload: {
     username: string;
+    email: string;
     password: string;
-    displayName: string;
-    email?: string;
-    workspaceTitle?: string;
-  }): Promise<AuthSuccessResponse> {
-    return requestJson<AuthSuccessResponse>('/api/auth/register', {
+    displayName?: string;
+    acceptedTerms: boolean;
+    acceptedKvkk: boolean;
+  }): Promise<RegisterEmailResponse> {
+    return requestJson<RegisterEmailResponse>('/api/auth/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   },
+  async verifyEmail(token: string): Promise<AuthSuccessResponse & { message?: string }> {
+    return requestJson<AuthSuccessResponse & { message?: string }>('/api/auth/verify-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+  },
+  async resendVerification(email: string): Promise<{ message: string }> {
+    return requestJson<{ message: string }>('/api/auth/resend-verification', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+  },
+  async forgotPassword(email: string): Promise<{ message: string }> {
+    return requestJson<{ message: string }>('/api/auth/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+  },
+  async resetPassword(token: string, newPassword: string): Promise<{ message: string }> {
+    return requestJson<{ message: string }>('/api/auth/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, newPassword }),
+    });
+  },
   async loginGoogle(payload: {
     credential?: string;
     accessToken?: string;
+    acceptedTerms?: boolean;
+    acceptedKvkk?: boolean;
   }): Promise<AuthSuccessResponse> {
     return requestJson<AuthSuccessResponse>('/api/auth/google', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+  },
+  async acceptLegalConsent(): Promise<{ user: AuthUser; message: string }> {
+    return requestJson<{ user: AuthUser; message: string }>('/api/auth/accept-legal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ acceptedTerms: true, acceptedKvkk: true }),
+    });
+  },
+  async logout(): Promise<{ success: boolean }> {
+    return requestJson<{ success: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    });
+  },
+  async requestDeleteAccount(password: string): Promise<{ message: string; email?: string }> {
+    return requestJson<{ message: string; email?: string }>('/api/auth/request-delete-account', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+  },
+  async confirmDeleteAccount(
+    token: string
+  ): Promise<{
+    success: boolean;
+    deletedFolderCount: number;
+    deletedPageCount: number;
+    message: string;
+  }> {
+    return requestJson<{
+      success: boolean;
+      deletedFolderCount: number;
+      deletedPageCount: number;
+      message: string;
+    }>('/api/auth/confirm-delete-account', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+  },
+  async getLegalConsents(): Promise<LegalConsentsAdminResponse> {
+    return requestJson<LegalConsentsAdminResponse>('/api/admin/legal-consents');
   },
   async saveGoogleClientId(googleClientId: string): Promise<{ googleClientId: string }> {
     return requestJson<{ googleClientId: string }>('/api/auth/google/config', {
@@ -873,6 +1031,7 @@ export const apiClient = {
     workspaceSubtitle?: string;
     workspaceSlug?: string;
     workspacePin?: string;
+    currentPassword?: string;
     newPassword?: string;
     googleClientId?: string;
     allowPublicRegistration?: boolean;
@@ -1571,10 +1730,13 @@ interface AuthState {
   isInitializing: boolean;
   isSubmitting: boolean;
   error: string | null;
+  errorCode: string | null;
 
   checkAuthStatus: () => Promise<void>;
   clearError: () => void;
   setError: (msg: string | null) => void;
+  setAuthenticatedSession: (token: string, user: AuthUser) => void;
+  acceptLegalConsent: () => Promise<boolean>;
   setupInitialAdmin: (payload: {
     username: string;
     password: string;
@@ -1583,15 +1745,14 @@ interface AuthState {
     workspaceSubtitle?: string;
   }) => Promise<boolean>;
   login: (username: string, password: string) => Promise<boolean>;
-  register: (payload: {
-    username: string;
-    password: string;
-    displayName: string;
-    email?: string;
-    workspaceTitle?: string;
-  }) => Promise<boolean>;
-  loginWithGoogleCredential: (credential: string) => Promise<boolean>;
-  loginWithGoogleAccessToken: (accessToken: string) => Promise<boolean>;
+  loginWithGoogleCredential: (
+    credential: string,
+    consents?: { acceptedTerms?: boolean; acceptedKvkk?: boolean }
+  ) => Promise<boolean>;
+  loginWithGoogleAccessToken: (
+    accessToken: string,
+    consents?: { acceptedTerms?: boolean; acceptedKvkk?: boolean }
+  ) => Promise<boolean>;
   saveGoogleClientId: (googleClientId: string) => Promise<boolean>;
   finishGoogleOnboarding: () => void;
   updateWorkspaceSettings: (payload: {
@@ -1601,6 +1762,7 @@ interface AuthState {
     workspaceSubtitle?: string;
     workspaceSlug?: string;
     workspacePin?: string;
+    currentPassword?: string;
     newPassword?: string;
     googleClientId?: string;
     allowPublicRegistration?: boolean;
@@ -1617,12 +1779,44 @@ export const useAuthStore = create<AuthState>((set) => ({
   isInitializing: true,
   isSubmitting: false,
   error: null,
+  errorCode: null,
 
-  clearError: () => set({ error: null }),
-  setError: (msg) => set({ error: msg }),
+  clearError: () => set({ error: null, errorCode: null }),
+  setError: (msg) => set({ error: msg, errorCode: null }),
+  setAuthenticatedSession: (token, user) => {
+    setStoredToken(token);
+    set({
+      user,
+      pendingGoogleOnboarding: false,
+      needsInitialSetup: false,
+      isInitializing: false,
+      isSubmitting: false,
+      error: null,
+      errorCode: null,
+    });
+  },
+
+  acceptLegalConsent: async () => {
+    set({ isSubmitting: true, error: null, errorCode: null });
+    try {
+      const res = await apiClient.acceptLegalConsent();
+      set({
+        user: res.user,
+        isSubmitting: false,
+      });
+      return true;
+    } catch (err: any) {
+      set({
+        isSubmitting: false,
+        error: err?.message || 'Kullanım koşulları ve KVKK onamı kaydedilemedi.',
+        errorCode: err?.code || null,
+      });
+      return false;
+    }
+  },
 
   checkAuthStatus: async () => {
-    set({ isInitializing: true, error: null });
+    set({ isInitializing: true, error: null, errorCode: null });
     try {
       const status = await apiClient.getAuthStatus();
       if (!status.user && getStoredToken()) {
@@ -1640,12 +1834,13 @@ export const useAuthStore = create<AuthState>((set) => ({
       set({
         isInitializing: false,
         error: err.message || 'Oturum durumu kontrol edilemedi.',
+        errorCode: err?.code || null,
       });
     }
   },
 
   setupInitialAdmin: async (payload) => {
-    set({ isSubmitting: true, error: null });
+    set({ isSubmitting: true, error: null, errorCode: null });
     try {
       const res = await apiClient.setupInitialAdmin(payload);
       setStoredToken(res.token);
@@ -1657,46 +1852,40 @@ export const useAuthStore = create<AuthState>((set) => ({
       });
       return true;
     } catch (err: any) {
-      set({ isSubmitting: false, error: err.message || 'Kurulum tamamlanamadı.' });
+      set({
+        isSubmitting: false,
+        error: err.message || 'Kurulum tamamlanamadı.',
+        errorCode: err?.code || null,
+      });
       return false;
     }
   },
 
   login: async (username, password) => {
-    set({ isSubmitting: true, error: null });
+    set({ isSubmitting: true, error: null, errorCode: null });
     try {
       const res = await apiClient.login({ username, password });
       setStoredToken(res.token);
       set({ user: res.user, pendingGoogleOnboarding: false, isSubmitting: false });
       return true;
     } catch (err: any) {
-      set({ isSubmitting: false, error: err.message || 'Giriş yapılamadı.' });
-      return false;
-    }
-  },
-
-  register: async (payload) => {
-    set({ isSubmitting: true, error: null });
-    try {
-      const res = await apiClient.register(payload);
-      setStoredToken(res.token);
       set({
-        user: res.user,
-        pendingGoogleOnboarding: false,
-        needsInitialSetup: false,
         isSubmitting: false,
+        error: err.message || 'Giriş yapılamadı.',
+        errorCode: err?.code || null,
       });
-      return true;
-    } catch (err: any) {
-      set({ isSubmitting: false, error: err.message || 'Kayıt oluşturulamadı.' });
       return false;
     }
   },
 
-  loginWithGoogleCredential: async (credential) => {
-    set({ isSubmitting: true, error: null });
+  loginWithGoogleCredential: async (credential, consents) => {
+    set({ isSubmitting: true, error: null, errorCode: null });
     try {
-      const res = await apiClient.loginGoogle({ credential });
+      const res = await apiClient.loginGoogle({
+        credential,
+        acceptedTerms: consents?.acceptedTerms,
+        acceptedKvkk: consents?.acceptedKvkk,
+      });
       setStoredToken(res.token);
       set({
         user: res.user,
@@ -1706,15 +1895,23 @@ export const useAuthStore = create<AuthState>((set) => ({
       });
       return true;
     } catch (err: any) {
-      set({ isSubmitting: false, error: err.message || 'Google ile giriş yapılamadı.' });
+      set({
+        isSubmitting: false,
+        error: err.message || 'Google ile giriş yapılamadı.',
+        errorCode: err?.code || null,
+      });
       return false;
     }
   },
 
-  loginWithGoogleAccessToken: async (accessToken) => {
-    set({ isSubmitting: true, error: null });
+  loginWithGoogleAccessToken: async (accessToken, consents) => {
+    set({ isSubmitting: true, error: null, errorCode: null });
     try {
-      const res = await apiClient.loginGoogle({ accessToken });
+      const res = await apiClient.loginGoogle({
+        accessToken,
+        acceptedTerms: consents?.acceptedTerms,
+        acceptedKvkk: consents?.acceptedKvkk,
+      });
       setStoredToken(res.token);
       set({
         user: res.user,
@@ -1724,7 +1921,11 @@ export const useAuthStore = create<AuthState>((set) => ({
       });
       return true;
     } catch (err: any) {
-      set({ isSubmitting: false, error: err.message || 'Google bağlantısı başarısız.' });
+      set({
+        isSubmitting: false,
+        error: err.message || 'Google bağlantısı başarısız.',
+        errorCode: err?.code || null,
+      });
       return false;
     }
   },
@@ -1768,6 +1969,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   logout: () => {
+    void apiClient.logout().catch(() => {});
     setStoredToken(null);
     set({ user: null, pendingGoogleOnboarding: false, error: null });
   },
@@ -2122,6 +2324,173 @@ function computeAnchoredPanForZoom(
   );
 }
 
+export const DEMO_FOLDER: FolderItem = {
+  id: 'demo-ornek-klasor',
+  title: 'Örnek Yapı Ruhsatı & Proje Başvuru Dosyası',
+  description:
+    'Evraka 3B interaktif dosya deneyimi: 5 örnek evrak, kutu/elips/pin kritik uyarılar ve katlanabilir A3 mimari proje paftası.',
+  category: 'Örnek İnteraktif Demo',
+  isPublished: true,
+  orderIndex: 0,
+  createdAt: '2026-12-07T00:00:00.000Z',
+  updatedAt: '2026-12-07T00:00:00.000Z',
+  pages: [
+    {
+      id: 'demo-page-01',
+      orderIndex: 0,
+      imageUrl: '/assets/demo/page-01.webp',
+      thumbnailUrl: '/assets/demo/thumb-01.webp',
+      naturalWidth: 1240,
+      naturalHeight: 1754,
+      paperSize: 'A4',
+      sourceFileName: '01_basvuru_dilekcesi.pdf',
+      createdAt: '2026-12-07T00:00:00.000Z',
+      hotspots: [
+        {
+          id: 'demo-hs-1a',
+          shape: 'rect',
+          x: 55,
+          y: 73,
+          width: 36,
+          height: 11,
+          title: 'Islak İmza Zorunludur',
+          message:
+            'Başvuru dilekçesinin sağ altındaki kehribar kutu içi mutlaka mavi tükenmez kalemle ve yetkili kişi tarafından ıslak imzalanmalıdır.',
+        },
+        {
+          id: 'demo-hs-1b',
+          shape: 'ellipse',
+          x: 16,
+          y: 72,
+          width: 22,
+          height: 14,
+          title: 'Firma Kaşesi ve Tarih',
+          message:
+            'Kurum veya şirket unvanının net okunduğu mavi resmi kaşe ile güncel başvuru tarihi bu alanda eksiksiz yer almalıdır.',
+        },
+      ],
+    },
+    {
+      id: 'demo-page-02',
+      orderIndex: 1,
+      imageUrl: '/assets/demo/page-02.webp',
+      thumbnailUrl: '/assets/demo/thumb-02.webp',
+      naturalWidth: 1240,
+      naturalHeight: 1754,
+      paperSize: 'A4',
+      sourceFileName: '02_tapu_ve_kimlik_beyani.docx',
+      createdAt: '2026-12-07T00:00:00.000Z',
+      hotspots: [
+        {
+          id: 'demo-hs-2a',
+          shape: 'pin',
+          x: 82,
+          y: 14,
+          width: 0,
+          height: 0,
+          title: 'e-Devlet Doğrulama Karekodu',
+          message:
+            'Web Tapu belgesinin son 30 gün içinde alınmış olması ve sağ üstteki e-Devlet doğrulama karekodunun taranabilir netlikte bulunması gerekir.',
+        },
+        {
+          id: 'demo-hs-2b',
+          shape: 'rect',
+          x: 10,
+          y: 29,
+          width: 81,
+          height: 15,
+          title: 'Ada / Parsel Eşleşmesi',
+          message:
+            'Tapu özetindeki Ada (1428) ve Parsel (17) bilgileri, 4. sayfadaki katlı A3 mimari proje anteti ile birebir uyumlu olmalıdır.',
+        },
+      ],
+    },
+    {
+      id: 'demo-page-03',
+      orderIndex: 2,
+      imageUrl: '/assets/demo/page-03.webp',
+      thumbnailUrl: '/assets/demo/thumb-03.webp',
+      naturalWidth: 1240,
+      naturalHeight: 1754,
+      paperSize: 'A4',
+      sourceFileName: '03_harc_ve_evrak_kontrol_listesi.xlsx',
+      createdAt: '2026-12-07T00:00:00.000Z',
+      hotspots: [
+        {
+          id: 'demo-hs-3a',
+          shape: 'rect',
+          x: 10,
+          y: 41,
+          width: 81,
+          height: 8,
+          title: 'Harç Tahsilat Onayı',
+          message:
+            'Excel çizelgesindeki toplam 14.850,00 TL harç bedelinin yatırıldığını gösteren kurum vezne makbuzu veya banka dekontu tutarla eşleşmelidir.',
+        },
+      ],
+    },
+    {
+      id: 'demo-page-04',
+      orderIndex: 3,
+      imageUrl: '/assets/demo/page-04.webp',
+      thumbnailUrl: '/assets/demo/thumb-04.webp',
+      naturalWidth: 2480,
+      naturalHeight: 1754,
+      paperSize: 'A3',
+      sourceFileName: '04_mimari_vaziyet_plani_A3.pdf',
+      createdAt: '2026-12-07T00:00:00.000Z',
+      hotspots: [
+        {
+          id: 'demo-hs-4a',
+          shape: 'pin',
+          x: 50,
+          y: 46,
+          width: 0,
+          height: 0,
+          title: 'Katlanabilir A3 Proje Paftası',
+          message:
+            "Bu sayfa katlı bir A3 çizimdir! Uyarıları onayladıktan sonra sağdaki 'Sağa Çekiniz' tutamacına tıklayıp geniş A3 planı açabilir, %450'ye kadar yakınlaştırabilirsiniz.",
+        },
+        {
+          id: 'demo-hs-4b',
+          shape: 'ellipse',
+          x: 64,
+          y: 69,
+          width: 24,
+          height: 13,
+          title: 'Proje Müellifi Mühür & Antet',
+          message:
+            'Sağdaki proje antetinde mimar veya mühendisin güncel sicil numarası, ıslak imzası ve onay mührü açıkça görünmelidir.',
+        },
+      ],
+    },
+    {
+      id: 'demo-page-05',
+      orderIndex: 4,
+      imageUrl: '/assets/demo/page-05.webp',
+      thumbnailUrl: '/assets/demo/thumb-05.webp',
+      naturalWidth: 1240,
+      naturalHeight: 1754,
+      paperSize: 'A4',
+      sourceFileName: '05_taahhutname_ve_teslim_onayi.pdf',
+      createdAt: '2026-12-07T00:00:00.000Z',
+      hotspots: [
+        {
+          id: 'demo-hs-5a',
+          shape: 'pin',
+          x: 50,
+          y: 78,
+          width: 0,
+          height: 0,
+          title: 'Demo Klasörünü Tamamladınız!',
+          message:
+            'Ücretsiz hesap açıp PDF, Word, Excel ve görsel belgelerinizi yükleyerek bunun gibi etkileşimli 3B klasörler oluşturabilir, tek link veya QR kodla paylaşabilirsiniz.',
+        },
+      ],
+    },
+  ],
+};
+
 interface ViewerState {
   folder: FolderItem | null;
   workspace: PublicWorkspace | null;
@@ -2143,6 +2512,7 @@ interface ViewerState {
     identifier: string,
     opts?: { isPublic?: boolean; pin?: string; workspaceId?: string }
   ) => Promise<void>;
+  loadLocalFolder: (folder: FolderItem) => void;
   resetViewer: () => void;
   setDefaultFitZoom: (fitZoom: number, applyNow?: boolean) => void;
   setZoomLevel: (zoom: number) => void;
@@ -2227,6 +2597,29 @@ export const useViewerStore = create<ViewerState>((set, get) => ({
     } catch (err: any) {
       set({ isLoading: false, error: err.message || 'Başvuru dosyası yüklenemedi.' });
     }
+  },
+
+  loadLocalFolder: (folder) => {
+    const ackMap: Record<string, boolean> = {};
+    for (const p of folder.pages) {
+      if (completedSpotlightPageIds.has(p.id)) ackMap[p.id] = true;
+    }
+    set({
+      folder,
+      workspace: null,
+      requiresPin: false,
+      lockedTitle: null,
+      isLoading: false,
+      error: null,
+      currentPageIndex: -1,
+      a3UnfoldTarget: {},
+      a3UnfoldCurrent: {},
+      zoomLevel: 1.0,
+      panOffset: { x: 0, y: 0 },
+      isSpotlightActive: false,
+      activeHotspotIndex: 0,
+      acknowledgedPages: ackMap,
+    });
   },
 
   resetViewer: () =>
@@ -2756,6 +3149,10 @@ const FirstRunSetupView: React.FC<{
     e.preventDefault();
     clearError();
     setLocalErr(null);
+    if (password.length < 6) {
+      setLocalErr('Yönetici şifresi en az 6 karakter olmalıdır.');
+      return;
+    }
     if (password !== passwordConfirm) {
       setLocalErr('Girdiğiniz şifreler birbiriyle eşleşmiyor.');
       return;
@@ -2853,12 +3250,12 @@ const FirstRunSetupView: React.FC<{
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs font-semibold text-slate-300 mb-1">
-              Şifre (En az 4 karakter)
+              Şifre (En az 6 karakter)
             </label>
             <input
               type="password"
               required
-              minLength={4}
+              minLength={6}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••"
@@ -2872,7 +3269,7 @@ const FirstRunSetupView: React.FC<{
             <input
               type="password"
               required
-              minLength={4}
+              minLength={6}
               value={passwordConfirm}
               onChange={(e) => setPasswordConfirm(e.target.value)}
               placeholder="••••••••"
@@ -2919,17 +3316,329 @@ const FirstRunSetupView: React.FC<{
   );
 };
 
+const FALLBACK_TERMS_TEXT = `EVRAKA KULLANIM KOŞULLARI VE SORUMLULUK REDDİ SÖZLEŞMESİ
+• Kullanıcılar tarafından sisteme yüklenen belgelerdeki kişisel veriler, özel nitelikli veriler ve telif haklarından doğabilecek 6698 sayılı KVKK ihlallerinin tüm hukuki ve cezai sorumluluğu münhasıran ilgili içeriği oluşturan kullanıcıya aittir; platform işleticisi mesuliyet kabul etmez.
+• Resmî soruşturma veya yetkili adli makam / emniyet güçlerinin usulüne uygun talebi halinde IP, zaman damgası, e-posta ve erişim/onam log kayıtları yetkili makamlarla paylaşılabilir.`;
+
+const FALLBACK_KVKK_TEXT = `6698 SAYILI KVKK KAPSAMINDA AYDINLATMA METNİ VE ONAM FORMU
+• Sistemin teknik çalışma prensibi gereği; hesap açma, e-posta doğrulama, şifre sıfırlama ve güvenli 3B dosya paylaşımı için kullanıcı adı, e-posta, şifre özeti, istemci IP adresi ve tarayıcı log kayıtlarının saklanması zorunludur.
+• TCP/IP protokolü gereği istemci MAC adresi HTTP üzerinden teknik olarak alınamadığından yasal delil olarak gerçek IP adresi, zaman damgası, onay sürümü ve SHA-256 özeti kayıt altına alınır.`;
+
+const LegalDocumentModal: React.FC<{
+  open: boolean;
+  initialTab?: 'terms' | 'kvkk';
+  onClose: () => void;
+}> = ({ open, initialTab = 'terms', onClose }) => {
+  const [tab, setTab] = useState<'terms' | 'kvkk'>(initialTab);
+  const [docs, setDocs] = useState<LegalDocsResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setTab(initialTab);
+    if (docs) return;
+    setLoading(true);
+    apiClient
+      .getLegalDocs()
+      .then((d) => setDocs(d))
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [open, initialTab, docs]);
+
+  if (!open) return null;
+
+  const activeTitle =
+    tab === 'terms'
+      ? 'Kullanım Koşulları & Sorumluluk Reddi'
+      : 'KVKK Aydınlatma Metni & Onam Formu';
+  const activeVersion =
+    tab === 'terms'
+      ? docs?.termsVersion || '2026-12-08-v1'
+      : docs?.kvkkVersion || '2026-12-08-v1';
+  const activeSha = tab === 'terms' ? docs?.termsSha256 : docs?.kvkkSha256;
+  const activeBody =
+    tab === 'terms'
+      ? docs?.termsText || FALLBACK_TERMS_TEXT
+      : docs?.kvkkText || FALLBACK_KVKK_TEXT;
+
+  return (
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="max-w-2xl w-full rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden max-h-[88vh] flex flex-col"
+      >
+        <div className="px-6 py-4 bg-slate-950/70 border-b border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <Scale className="w-5 h-5 text-amber-400" />
+            <div>
+              <h3 className="text-sm font-bold text-white">{activeTitle}</h3>
+              <p className="text-[11px] text-slate-400">
+                Sürüm: {activeVersion}
+                {activeSha ? ` • SHA-256: ${activeSha.slice(0, 14)}…` : ''}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="px-6 pt-3 flex items-center gap-3 border-b border-slate-800 bg-slate-950/30">
+          <button
+            type="button"
+            onClick={() => setTab('terms')}
+            className={`pb-2.5 px-2 text-xs font-bold border-b-2 transition-colors ${
+              tab === 'terms'
+                ? 'border-amber-500 text-amber-400'
+                : 'border-transparent text-slate-400 hover:text-white'
+            }`}
+          >
+            Kullanım Koşulları &amp; Sorumluluk Reddi
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('kvkk')}
+            className={`pb-2.5 px-2 text-xs font-bold border-b-2 transition-colors ${
+              tab === 'kvkk'
+                ? 'border-amber-500 text-amber-400'
+                : 'border-transparent text-slate-400 hover:text-white'
+            }`}
+          >
+            KVKK Aydınlatma &amp; Onam Formu
+          </button>
+        </div>
+
+        <div className="p-6 overflow-y-auto flex-1">
+          {loading ? (
+            <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+              <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+              <span>Hukuki metin yükleniyor...</span>
+            </div>
+          ) : (
+            <pre className="whitespace-pre-wrap font-sans text-xs sm:text-[13px] text-slate-200 leading-relaxed bg-slate-950/60 border border-slate-800 rounded-xl p-4">
+              {activeBody}
+            </pre>
+          )}
+        </div>
+
+        <div className="px-6 py-3.5 bg-slate-950/70 border-t border-slate-800 flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs transition-colors"
+          >
+            Kapat
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const MandatoryLegalConsentGate: React.FC<{
+  isModal?: boolean;
+  onLoggedOut?: () => void;
+}> = ({ isModal = false, onLoggedOut }) => {
+  const { user, isSubmitting, error, clearError, acceptLegalConsent, logout } = useAuthStore();
+  const [tab, setTab] = useState<'terms' | 'kvkk'>('terms');
+  const [docs, setDocs] = useState<LegalDocsResponse | null>(null);
+  const [docsLoading, setDocsLoading] = useState(true);
+  const [accepted, setAccepted] = useState(false);
+  const [localErr, setLocalErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    clearError();
+    let active = true;
+    setDocsLoading(true);
+    apiClient
+      .getLegalDocs()
+      .then((d) => {
+        if (active) setDocs(d);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setDocsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [clearError]);
+
+  const handleConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearError();
+    setLocalErr(null);
+    if (!accepted) {
+      setLocalErr(
+        'Devam edebilmek için Kullanım Koşulları ve KVKK Onam Formunu okuyup onay kutusunu işaretlemeniz zorunludur.'
+      );
+      return;
+    }
+    await acceptLegalConsent();
+  };
+
+  const handleRejectLogout = () => {
+    logout();
+    if (onLoggedOut) onLoggedOut();
+  };
+
+  const activeVersion =
+    tab === 'terms'
+      ? docs?.termsVersion || '2026-12-08-v1'
+      : docs?.kvkkVersion || '2026-12-08-v1';
+  const activeSha = tab === 'terms' ? docs?.termsSha256 : docs?.kvkkSha256;
+  const activeBody =
+    tab === 'terms'
+      ? docs?.termsText || FALLBACK_TERMS_TEXT
+      : docs?.kvkkText || FALLBACK_KVKK_TEXT;
+
+  const card = (
+    <div className="max-w-2xl w-full rounded-2xl bg-slate-900 border border-amber-500/40 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+      <div className="px-6 py-4 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
+            <Scale className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-sm sm:text-base font-bold text-white leading-tight">
+              Zorunlu Kullanım Koşulları &amp; KVKK Onayı
+            </h1>
+            <p className="text-[11px] text-slate-400 truncate">
+              {user?.email || user?.username} ({user?.authProvider === 'google' ? 'Google Hesabı' : 'Yerel Hesap'}) • Onaylamadan panele geçilemez
+            </p>
+          </div>
+        </div>
+        <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold text-amber-300">
+          <Lock className="w-3 h-3" />
+          Zorunlu Adım
+        </span>
+      </div>
+
+      <div className="px-6 py-3 bg-amber-500/10 border-b border-amber-500/20 text-[11px] text-amber-200 flex items-start gap-2.5 leading-relaxed">
+        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+        <p>
+          Hesabınızla yönetim panelini kullanabilmeniz için sistemin teknik çalışma prensibi gereği zorunlu veri işleme aydınlatmasını ve içerik yükleyen kullanıcının KVKK sorumluluğu ile yasal durumlarda IP/log paylaşım koşullarını onaylamanız gerekmektedir.
+        </p>
+      </div>
+
+      <div className="px-6 pt-3 flex items-center gap-3 border-b border-slate-800 bg-slate-950/40 shrink-0">
+        <button
+          type="button"
+          onClick={() => setTab('terms')}
+          className={`pb-2.5 px-2 text-xs font-bold border-b-2 transition-colors ${
+            tab === 'terms'
+              ? 'border-amber-500 text-amber-400'
+              : 'border-transparent text-slate-400 hover:text-white'
+          }`}
+        >
+          Kullanım Koşulları &amp; Sorumluluk Reddi
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('kvkk')}
+          className={`pb-2.5 px-2 text-xs font-bold border-b-2 transition-colors ${
+            tab === 'kvkk'
+              ? 'border-amber-500 text-amber-400'
+              : 'border-transparent text-slate-400 hover:text-white'
+          }`}
+        >
+          KVKK Aydınlatma &amp; Onam Formu
+        </button>
+        <span className="ml-auto text-[10px] text-slate-500 hidden sm:inline">
+          Sürüm: {activeVersion}
+          {activeSha ? ` • ${activeSha.slice(0, 10)}` : ''}
+        </span>
+      </div>
+
+      <div className="p-5 overflow-y-auto flex-1 bg-slate-950/30">
+        {docsLoading ? (
+          <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+            <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+            <span>Hukuki metinler yükleniyor...</span>
+          </div>
+        ) : (
+          <pre className="whitespace-pre-wrap font-sans text-xs sm:text-[13px] text-slate-200 leading-relaxed bg-slate-950/80 border border-slate-800 rounded-xl p-4">
+            {activeBody}
+          </pre>
+        )}
+      </div>
+
+      <form onSubmit={handleConfirm} className="px-6 py-4 bg-slate-950/80 border-t border-slate-800 space-y-3 shrink-0">
+        {(localErr || error) && (
+          <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 text-xs flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{localErr || error}</span>
+          </div>
+        )}
+
+        <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-900/90 border border-slate-700/80 cursor-pointer hover:border-amber-500/50 transition-colors">
+          <input
+            type="checkbox"
+            checked={accepted}
+            onChange={(e) => {
+              setAccepted(e.target.checked);
+              setLocalErr(null);
+            }}
+            className="mt-0.5 w-4 h-4 rounded accent-amber-500 cursor-pointer shrink-0"
+          />
+          <span className="text-[11px] sm:text-xs text-slate-200 leading-relaxed">
+            <strong>Kullanım Koşullarını</strong> ve <strong>KVKK Aydınlatma / Onam Formunu</strong> okudum; sistemin çalışması için zorunlu veri işlenmesini, yüklediğim belgelerden doğabilecek KVKK sorumluluğunun şahsıma ait olduğunu ve gerekli yasal durumlarda IP/zaman damgası/log kayıtlarımın yetkili adli makamlar ve emniyet güçleriyle paylaşılabileceğini kabul ve onaylıyorum.
+          </span>
+        </label>
+
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+          <button
+            type="button"
+            onClick={handleRejectLogout}
+            disabled={isSubmitting}
+            className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold text-slate-300 inline-flex items-center justify-center gap-2 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Onaylamıyorum (Çıkış Yap)
+          </button>
+          <button
+            type="submit"
+            disabled={isSubmitting || !accepted}
+            className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 font-extrabold text-xs sm:text-sm inline-flex items-center justify-center gap-2 transition-colors shadow-lg shadow-amber-500/20"
+          >
+            {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+            Onayla ve Panele Devam Et
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
+  if (isModal) return card;
+
+  return (
+    <div className="fixed inset-0 z-[120] min-h-screen w-screen bg-slate-950/95 backdrop-blur-md text-slate-100 flex items-center justify-center p-4 overflow-y-auto">
+      {card}
+    </div>
+  );
+};
+
 const AuthView: React.FC<{
   isModal?: boolean;
+  initialMode?: 'login' | 'register';
   onClose?: () => void;
   onSuccess?: () => void;
-}> = ({ isModal = false, onClose, onSuccess }) => {
+}> = ({ isModal = false, initialMode = 'login', onClose, onSuccess }) => {
   const {
     user,
     pendingGoogleOnboarding,
+    allowPublicRegistration,
     googleClientId,
     isSubmitting,
     error,
+    errorCode,
     clearError,
     setError,
     login,
@@ -2939,8 +3648,38 @@ const AuthView: React.FC<{
     updateWorkspaceSettings,
   } = useAuthStore();
 
+  const [viewMode, setViewMode] = useState<
+    'login' | 'register' | 'forgot' | 'verify_sent' | 'google_consent'
+  >(initialMode);
+
+  // Giriş formu
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [resendEmailDraft, setResendEmailDraft] = useState('');
+  const [resendBusy, setResendBusy] = useState(false);
+
+  // Kayıt formu (kullanıcı adı, e-posta, şifre + zorunlu onam)
+  const [regUsername, setRegUsername] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regPasswordConfirm, setRegPasswordConfirm] = useState('');
+  const [acceptedLegal, setAcceptedLegal] = useState(false);
+  const [regBusy, setRegBusy] = useState(false);
+  const [sentEmailAddress, setSentEmailAddress] = useState('');
+
+  // Şifremi Unuttum formu
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotBusy, setForgotBusy] = useState(false);
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [localErr, setLocalErr] = useState<string | null>(null);
+
+  // Google ile bağlanan yeni kullanıcı onayı
+  const [pendingGoogleAccessToken, setPendingGoogleAccessToken] = useState<string | null>(null);
+  const [googleConsentAccepted, setGoogleConsentAccepted] = useState(false);
+
+  // Hukuki metin önizleme modalı
+  const [legalModalTab, setLegalModalTab] = useState<'terms' | 'kvkk' | null>(null);
+
   const [isPopupOpening, setIsPopupOpening] = useState(false);
   const [showClientIdSetup, setShowClientIdSetup] = useState(false);
   const [clientIdDraft, setClientIdDraft] = useState('');
@@ -2951,6 +3690,10 @@ const AuthView: React.FC<{
   const [profileWorkspaceTitle, setProfileWorkspaceTitle] = useState('');
   const [profileNewPassword, setProfileNewPassword] = useState('');
   const [profileLocalErr, setProfileLocalErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setViewMode(initialMode);
+  }, [initialMode]);
 
   useEffect(() => {
     if (pendingGoogleOnboarding && user) {
@@ -3002,8 +3745,13 @@ const AuthView: React.FC<{
       script.addEventListener('error', onErr, { once: true });
     });
 
-  const launchGoogleOAuthPopup = async (activeClientId: string) => {
+  const launchGoogleOAuthPopup = async (
+    activeClientId: string,
+    consents?: { acceptedTerms?: boolean; acceptedKvkk?: boolean }
+  ) => {
     clearError();
+    setLocalErr(null);
+    setLocalNotice(null);
     const cleanClientId = extractCleanGoogleClientId(activeClientId) || DEFAULT_GOOGLE_CLIENT_ID;
     if (!cleanClientId) {
       setShowClientIdSetup(true);
@@ -3019,7 +3767,16 @@ const AuthView: React.FC<{
         callback: async (tokenResp: { access_token?: string; error?: string }) => {
           setIsPopupOpening(false);
           if (tokenResp?.access_token) {
-            await loginWithGoogleAccessToken(tokenResp.access_token);
+            const ok = await loginWithGoogleAccessToken(tokenResp.access_token, consents);
+            if (!ok) {
+              const st = useAuthStore.getState();
+              if (st.errorCode === 'CONSENT_REQUIRED') {
+                clearError();
+                setPendingGoogleAccessToken(tokenResp.access_token);
+                setGoogleConsentAccepted(false);
+                setViewMode('google_consent');
+              }
+            }
           } else {
             setError('Google hesap bağlantısı tamamlanmadı.');
           }
@@ -3042,17 +3799,132 @@ const AuthView: React.FC<{
     }
   };
 
+  const switchViewMode = (
+    nextMode: 'login' | 'register' | 'forgot' | 'verify_sent' | 'google_consent'
+  ) => {
+    clearError();
+    setLocalErr(null);
+    setLocalNotice(null);
+    setViewMode(nextMode);
+  };
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     clearError();
-    const ok = await login(username.trim(), password);
+    setLocalErr(null);
+    setLocalNotice(null);
+    const trimmed = username.trim();
+    if (trimmed.includes('@')) setResendEmailDraft(trimmed);
+    const ok = await login(trimmed, password);
     if (ok && onSuccess) onSuccess();
   };
 
-  const handleGoogleConnectClick = () => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     clearError();
+    setLocalErr(null);
+    setLocalNotice(null);
+
+    if (!acceptedLegal) {
+      setLocalErr(
+        'Kayıt olmak için Kullanım Koşulları ve KVKK Aydınlatma / Onam Formunu okuyup onaylamanız zorunludur.'
+      );
+      return;
+    }
+    if (regPassword !== regPasswordConfirm) {
+      setLocalErr('Girdiğiniz şifreler birbiriyle eşleşmiyor.');
+      return;
+    }
+
+    setRegBusy(true);
+    try {
+      const res = await apiClient.registerEmail({
+        username: regUsername.trim(),
+        email: regEmail.trim(),
+        password: regPassword,
+        acceptedTerms: true,
+        acceptedKvkk: true,
+      });
+      setSentEmailAddress(res.email || regEmail.trim());
+      setLocalNotice(res.message);
+      setViewMode('verify_sent');
+    } catch (err: any) {
+      setLocalErr(err?.message || 'Kayıt işlemi tamamlanamadı.');
+    } finally {
+      setRegBusy(false);
+    }
+  };
+
+  const handleResendVerification = async (targetEmail: string) => {
+    const cleanEmail = targetEmail.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setLocalErr('Doğrulama bağlantısı için lütfen geçerli e-posta adresinizi girin.');
+      return;
+    }
+    setLocalErr(null);
+    setLocalNotice(null);
+    setResendBusy(true);
+    try {
+      const res = await apiClient.resendVerification(cleanEmail);
+      setLocalNotice(res.message);
+    } catch (err: any) {
+      setLocalErr(err?.message || 'Doğrulama e-postası gönderilemedi.');
+    } finally {
+      setResendBusy(false);
+    }
+  };
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearError();
+    setLocalErr(null);
+    setLocalNotice(null);
+    setForgotBusy(true);
+    try {
+      const res = await apiClient.forgotPassword(forgotEmail.trim());
+      setLocalNotice(res.message);
+    } catch (err: any) {
+      setLocalErr(err?.message || 'Şifre sıfırlama bağlantısı gönderilemedi.');
+    } finally {
+      setForgotBusy(false);
+    }
+  };
+
+  const handleGoogleConnectClick = (withAcceptedConsent = false) => {
+    clearError();
+    setLocalErr(null);
+    if (withAcceptedConsent && !acceptedLegal) {
+      setLocalErr(
+        'Google ile hesap oluşturmak için önce Kullanım Koşulları ve KVKK Onam Formunu işaretlemelisiniz.'
+      );
+      return;
+    }
     const cleanId = extractCleanGoogleClientId(googleClientId) || DEFAULT_GOOGLE_CLIENT_ID;
-    void launchGoogleOAuthPopup(cleanId);
+    void launchGoogleOAuthPopup(
+      cleanId,
+      withAcceptedConsent ? { acceptedTerms: true, acceptedKvkk: true } : undefined
+    );
+  };
+
+  const handleCompleteGoogleConsent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearError();
+    setLocalErr(null);
+    if (!googleConsentAccepted) {
+      setLocalErr('Devam etmek için Kullanım Koşulları ve KVKK Onam Formunu onaylamalısınız.');
+      return;
+    }
+    if (!pendingGoogleAccessToken) {
+      setViewMode('login');
+      return;
+    }
+    const ok = await loginWithGoogleAccessToken(pendingGoogleAccessToken, {
+      acceptedTerms: true,
+      acceptedKvkk: true,
+    });
+    if (ok) {
+      setPendingGoogleAccessToken(null);
+    }
   };
 
   const handleSaveClientIdAndConnect = async (e: React.FormEvent) => {
@@ -3080,6 +3952,9 @@ const AuthView: React.FC<{
 
   // ADIM 2: GOOGLE İLE BAĞLANDIKTAN SONRAKİ KİŞİSEL BİLGİLER & İSTEĞE BAĞLI ŞİFRE EKRANI
   if (pendingGoogleOnboarding && user) {
+    if (user.needsLegalConsent) {
+      return <MandatoryLegalConsentGate isModal={isModal} onLoggedOut={handleCancelOrClose} />;
+    }
     const hasEdits =
       profileDisplayName.trim() !== (user.displayName || '').trim() ||
       profileUsername.trim().toLowerCase() !== (user.username || '').trim().toLowerCase() ||
@@ -3096,8 +3971,8 @@ const AuthView: React.FC<{
         return;
       }
 
-      if (profileNewPassword && profileNewPassword.length < 4) {
-        setProfileLocalErr('Belirleyeceğiniz şifre en az 4 karakter olmalıdır.');
+      if (profileNewPassword && profileNewPassword.length < 6) {
+        setProfileLocalErr('Belirleyeceğiniz şifre en az 6 karakter olmalıdır.');
         return;
       }
 
@@ -3278,15 +4153,27 @@ const AuthView: React.FC<{
   }
 
   // ADIM 1: KULLANICI ADI + ŞİFRE VE ALTINDA GOOGLE İLE BAĞLAN POPUP SEÇENEĞİ
+  const activeBannerError = localErr || error;
+  const headerTitle =
+    viewMode === 'register'
+      ? 'Yeni Hesap Oluşturun'
+      : viewMode === 'forgot'
+      ? 'Şifremi Unuttum'
+      : viewMode === 'verify_sent'
+      ? 'E-posta Doğrulaması Bekleniyor'
+      : viewMode === 'google_consent'
+      ? 'Hesap Oluşturma Onayı'
+      : 'Panelinize Giriş Yapın';
+
   const card = (
-    <div className="max-w-md w-full rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl p-7 relative">
-      <div className="flex items-center justify-between mb-5">
+    <div className="max-w-md w-full rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl p-6 sm:p-7 relative max-h-[92vh] overflow-y-auto">
+      <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400">
             <KeyRound className="w-5 h-5" />
           </div>
           <div>
-            <h1 className="text-base font-bold text-white">Panelinize Giriş Yapın</h1>
+            <h1 className="text-base font-bold text-white">{headerTitle}</h1>
             <p className="text-[11px] text-slate-400">Size Özel İzole 3D Dosya Masaüstü</p>
           </div>
         </div>
@@ -3308,140 +4195,455 @@ const AuthView: React.FC<{
         )}
       </div>
 
-      {error && (
-        <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs font-medium flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-          <span>{error}</span>
+      {allowPublicRegistration && (viewMode === 'login' || viewMode === 'register') && (
+        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800 mb-4">
+          <button
+            type="button"
+            onClick={() => switchViewMode('login')}
+            className={`py-2 rounded-lg text-xs font-bold transition-colors ${
+              viewMode === 'login'
+                ? 'bg-amber-500 text-slate-950 shadow'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Giriş Yap
+          </button>
+          <button
+            type="button"
+            onClick={() => switchViewMode('register')}
+            className={`py-2 rounded-lg text-xs font-bold transition-colors ${
+              viewMode === 'register'
+                ? 'bg-amber-500 text-slate-950 shadow'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Kayıt Ol
+          </button>
         </div>
       )}
 
-      <form onSubmit={handleLoginSubmit} className="space-y-3.5">
-        <div>
-          <label className="block text-xs font-semibold text-slate-300 mb-1">
-            Kullanıcı Adı veya E-Posta
-          </label>
-          <input
-            type="text"
-            required
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            placeholder="kullanici_adi"
-            className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
-          />
+      {activeBannerError && (
+        <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs font-medium flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+          <span>{activeBannerError}</span>
         </div>
+      )}
 
-        <div>
-          <label className="block text-xs font-semibold text-slate-300 mb-1">Şifre</label>
-          <input
-            type="password"
-            required
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="••••••••"
-            className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
-          />
+      {localNotice && (
+        <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 text-xs font-medium flex items-start gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <span>{localNotice}</span>
         </div>
+      )}
 
-        <button
-          type="submit"
-          disabled={isSubmitting || isPopupOpening}
-          className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors shadow-lg shadow-amber-500/20"
-        >
-          {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
-          Panele Giriş Yap
-        </button>
-      </form>
-
-      <div className="mt-5 pt-5 border-t border-slate-800">
-        <div className="text-center text-[11px] font-semibold text-slate-400 mb-3">
-          VEYA HESABINIZ YOKSA / TEK TIKLA BAĞLANIN
-        </div>
-
-        {!showClientIdSetup ? (
-          <>
-            <button
-              type="button"
-              onClick={handleGoogleConnectClick}
-              disabled={isSubmitting || isPopupOpening}
-              className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-900 font-bold text-xs inline-flex items-center justify-center gap-2.5 transition-colors shadow"
-            >
-              {isPopupOpening ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-slate-700" />
-                  <span>Google İzin Penceresi Açık...</span>
-                </>
-              ) : (
-                <>
-                  <svg className="w-4 h-4" viewBox="0 0 24 24">
-                    <path
-                      fill="#4285F4"
-                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
-                    />
-                  </svg>
-                  <span>Google ile Bağlan</span>
-                </>
-              )}
-            </button>
-            <p className="text-[11px] text-slate-400 text-center mt-2.5 leading-snug">
-              Google hesabınıza bağlandığınızda bilgileriniz doğrudan Google üzerinden çekilir.
-            </p>
-          </>
-        ) : (
-          <form
-            onSubmit={handleSaveClientIdAndConnect}
-            className="space-y-3 p-4 rounded-xl bg-slate-950 border border-amber-500/40"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-amber-300">
-                Canlı Google OAuth Bağlantısı İçin Client ID Girin
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowClientIdSetup(false)}
-                className="text-slate-400 hover:text-white"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+      {viewMode === 'login' && (
+        <>
+          {errorCode === 'EMAIL_NOT_VERIFIED' && (
+            <div className="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 space-y-2">
+              <div className="text-[11px] text-amber-200 font-semibold">
+                Doğrulama e-postası gelmediyse tekrar gönderebilirsiniz:
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="email"
+                  value={resendEmailDraft}
+                  onChange={(e) => setResendEmailDraft(e.target.value)}
+                  placeholder="ornek@eposta.com"
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  disabled={resendBusy}
+                  onClick={() => handleResendVerification(resendEmailDraft)}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-[11px] shrink-0"
+                >
+                  {resendBusy ? 'Gönderiliyor...' : 'Tekrar Gönder'}
+                </button>
+              </div>
             </div>
-            <p className="text-[11px] text-slate-300 leading-relaxed">
-              Gerçek Google OAuth popup penceresinin çalışması için Google Cloud Console →{' '}
-              <strong>APIs &amp; Services → Credentials → OAuth client ID (Web application)</strong>{' '}
-              altında Authorized JavaScript origins kısmına{' '}
-              <code className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 font-mono">
-                {typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3001'}
-              </code>{' '}
-              ekleyip aldığınız Client ID kodunu aşağıya yapıştırın:
-            </p>
-            <input
-              type="text"
-              required
-              value={clientIdDraft}
-              onChange={(e) => setClientIdDraft(e.target.value)}
-              placeholder="1234567890-xxxxx.apps.googleusercontent.com"
-              className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-amber-500"
-            />
+          )}
+
+          <form onSubmit={handleLoginSubmit} className="space-y-3.5">
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">
+                Kullanıcı Adı veya E-Posta
+              </label>
+              <input
+                type="text"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="kullanici_adi"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-300">Şifre</label>
+                <button
+                  type="button"
+                  onClick={() => switchViewMode('forgot')}
+                  className="text-[11px] font-semibold text-amber-400 hover:text-amber-300 transition-colors"
+                >
+                  Şifremi Unuttum?
+                </button>
+              </div>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
             <button
               type="submit"
               disabled={isSubmitting || isPopupOpening}
-              className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs transition-colors"
+              className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors shadow-lg shadow-amber-500/20"
             >
-              {isSubmitting ? 'Kaydediliyor...' : "Kaydet ve Google Popup'ını Aç"}
+              {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
+              Panele Giriş Yap
             </button>
           </form>
-        )}
-      </div>
+        </>
+      )}
+
+      {viewMode === 'register' && (
+        <form onSubmit={handleRegisterSubmit} className="space-y-3">
+          <div>
+            <label className="block text-xs font-semibold text-slate-300 mb-1">
+              Kullanıcı Adı
+            </label>
+            <input
+              type="text"
+              required
+              minLength={3}
+              maxLength={40}
+              pattern="[A-Za-z0-9._-]+"
+              title="Yalnızca harf, rakam, nokta, tire ve alt çizgi kullanabilirsiniz"
+              value={regUsername}
+              onChange={(e) => setRegUsername(e.target.value)}
+              placeholder="ornek_kullanici"
+              className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-amber-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-300 mb-1">
+              E-Posta Adresi <span className="text-slate-400 font-normal">(Doğrulama linki gider)</span>
+            </label>
+            <input
+              type="email"
+              required
+              value={regEmail}
+              onChange={(e) => setRegEmail(e.target.value)}
+              placeholder="ornek@eposta.com"
+              className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Şifre</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={regPassword}
+                onChange={(e) => setRegPassword(e.target.value)}
+                placeholder="En az 6 karakter"
+                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Şifre Tekrar</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={regPasswordConfirm}
+                onChange={(e) => setRegPasswordConfirm(e.target.value)}
+                placeholder="Şifreyi tekrarlayın"
+                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
+              />
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-700/80 space-y-2">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={acceptedLegal}
+                onChange={(e) => setAcceptedLegal(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-amber-500 shrink-0 rounded"
+              />
+              <span className="text-[11px] text-slate-300 leading-relaxed">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setLegalModalTab('terms');
+                  }}
+                  className="text-amber-400 underline underline-offset-2 font-bold hover:text-amber-300"
+                >
+                  Kullanım Koşulları &amp; Sorumluluk Reddi
+                </button>{' '}
+                ile{' '}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setLegalModalTab('kvkk');
+                  }}
+                  className="text-amber-400 underline underline-offset-2 font-bold hover:text-amber-300"
+                >
+                  KVKK Aydınlatma ve Onam Formunu
+                </button>{' '}
+                okudum; sistemin çalışması için hesap/log verilerimin saklanmasının zorunlu olduğunu, yüklediğim dosyalardaki KVKK sorumluluğunun tarafıma ait olduğunu ve gerekli durumlarda IP/log kayıtlarının adli makamlarla/emniyet güçleriyle paylaşılabileceğini kabul ediyorum.
+              </span>
+            </label>
+          </div>
+
+          <button
+            type="submit"
+            disabled={!acceptedLegal || regBusy || isPopupOpening}
+            className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors shadow-lg shadow-amber-500/20"
+          >
+            {regBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+            Kayıt Ol ve Doğrulama Linki Gönder
+          </button>
+        </form>
+      )}
+
+      {viewMode === 'forgot' && (
+        <form onSubmit={handleForgotSubmit} className="space-y-3.5">
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Kayıtlı e-posta adresinizi girin; şifrenizi yenilemeniz için tek kullanımlık sıfırlama bağlantısı gönderelim.
+          </p>
+          <div>
+            <label className="block text-xs font-semibold text-slate-300 mb-1">E-Posta Adresi</label>
+            <input
+              type="email"
+              required
+              value={forgotEmail}
+              onChange={(e) => setForgotEmail(e.target.value)}
+              placeholder="ornek@eposta.com"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => switchViewMode('login')}
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+            >
+              ← Giriş Ekranı
+            </button>
+            <button
+              type="submit"
+              disabled={forgotBusy}
+              className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-2"
+            >
+              {forgotBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+              Sıfırlama Bağlantısı Gönder
+            </button>
+          </div>
+        </form>
+      )}
+
+      {viewMode === 'verify_sent' && (
+        <div className="space-y-4">
+          <div className="p-4 rounded-xl bg-slate-950 border border-amber-500/40 space-y-2 text-xs text-slate-200 leading-relaxed">
+            <div className="font-bold text-amber-300">Son Adım: E-postanızı Onaylayın</div>
+            <p>
+              <strong>{sentEmailAddress}</strong> adresine doğrulama bağlantısı gönderildi. Gelen kutunuzdaki (veya gereksiz/spam klasöründeki) bağlantıya tıkladığınızda hesabınız aktifleşecektir.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={resendBusy}
+              onClick={() => handleResendVerification(sentEmailAddress)}
+              className="flex-1 py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-bold border border-slate-700"
+            >
+              {resendBusy ? 'Gönderiliyor...' : 'Linki Tekrar Gönder'}
+            </button>
+            <button
+              type="button"
+              onClick={() => switchViewMode('login')}
+              className="py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold"
+            >
+              Giriş Ekranına Dön
+            </button>
+          </div>
+        </div>
+      )}
+
+      {viewMode === 'google_consent' && (
+        <form onSubmit={handleCompleteGoogleConsent} className="space-y-4">
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Google hesabınız doğrulandı. İlk kez hesap oluşturduğunuz için kayıt işlemini tamamlamadan önce kullanım koşulları ve KVKK onayını vermeniz gerekmektedir.
+          </p>
+          <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-700/80">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={googleConsentAccepted}
+                onChange={(e) => setGoogleConsentAccepted(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-amber-500 shrink-0 rounded"
+              />
+              <span className="text-[11px] text-slate-300 leading-relaxed">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setLegalModalTab('terms');
+                  }}
+                  className="text-amber-400 underline underline-offset-2 font-bold hover:text-amber-300"
+                >
+                  Kullanım Koşulları &amp; Sorumluluk Reddi
+                </button>{' '}
+                ve{' '}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setLegalModalTab('kvkk');
+                  }}
+                  className="text-amber-400 underline underline-offset-2 font-bold hover:text-amber-300"
+                >
+                  KVKK Aydınlatma / Onam Formunu
+                </button>{' '}
+                okudum, kabul ediyorum.
+              </span>
+            </label>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setPendingGoogleAccessToken(null);
+                switchViewMode('login');
+              }}
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+            >
+              Vazgeç
+            </button>
+            <button
+              type="submit"
+              disabled={!googleConsentAccepted || isSubmitting}
+              className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-2"
+            >
+              {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+              Onayla ve Hesabı Oluştur
+            </button>
+          </div>
+        </form>
+      )}
+
+      {(viewMode === 'login' || viewMode === 'register') && (
+        <div className="mt-5 pt-4 border-t border-slate-800">
+          <div className="text-center text-[11px] font-semibold text-slate-400 mb-3">
+            {viewMode === 'register'
+              ? 'VEYA GOOGLE HESABINIZLA KAYDOLUN'
+              : 'VEYA HESABINIZ YOKSA / TEK TIKLA BAĞLANIN'}
+          </div>
+
+          {!showClientIdSetup ? (
+            <>
+              <button
+                type="button"
+                onClick={() => handleGoogleConnectClick(viewMode === 'register')}
+                disabled={isSubmitting || regBusy || isPopupOpening || (viewMode === 'register' && !acceptedLegal)}
+                className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 disabled:opacity-55 disabled:cursor-not-allowed text-slate-900 font-bold text-xs inline-flex items-center justify-center gap-2.5 transition-colors shadow"
+              >
+                {isPopupOpening ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-slate-700" />
+                    <span>Google İzin Penceresi Açık...</span>
+                  </>
+                ) : (
+                  <>
+                    <svg className="w-4 h-4" viewBox="0 0 24 24">
+                      <path
+                        fill="#4285F4"
+                        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
+                      />
+                    </svg>
+                    <span>{viewMode === 'register' ? 'Google ile Kayıt Ol' : 'Google ile Bağlan'}</span>
+                  </>
+                )}
+              </button>
+              <p className="text-[11px] text-slate-400 text-center mt-2.5 leading-snug">
+                Google hesabınıza bağlandığınızda bilgileriniz doğrudan Google üzerinden çekilir.
+              </p>
+            </>
+          ) : (
+            <form
+              onSubmit={handleSaveClientIdAndConnect}
+              className="space-y-3 p-4 rounded-xl bg-slate-950 border border-amber-500/40"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-amber-300">
+                  Canlı Google OAuth Bağlantısı İçin Client ID Girin
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowClientIdSetup(false)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                Gerçek Google OAuth popup penceresinin çalışması için Google Cloud Console →{' '}
+                <strong>APIs &amp; Services → Credentials → OAuth client ID (Web application)</strong>{' '}
+                altında Authorized JavaScript origins kısmına{' '}
+                <code className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 font-mono">
+                  {typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3001'}
+                </code>{' '}
+                ekleyip aldığınız Client ID kodunu aşağıya yapıştırın:
+              </p>
+              <input
+                type="text"
+                required
+                value={clientIdDraft}
+                onChange={(e) => setClientIdDraft(e.target.value)}
+                placeholder="1234567890-xxxxx.apps.googleusercontent.com"
+                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-amber-500"
+              />
+              <button
+                type="submit"
+                disabled={isSubmitting || isPopupOpening}
+                className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs transition-colors"
+              >
+                {isSubmitting ? 'Kaydediliyor...' : "Kaydet ve Google Popup'ını Aç"}
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
+      <LegalDocumentModal
+        open={legalModalTab !== null}
+        initialTab={legalModalTab || 'terms'}
+        onClose={() => setLegalModalTab(null)}
+      />
     </div>
   );
 
@@ -3457,7 +4659,7 @@ const AuthModal: React.FC<{
   open: boolean;
   onClose: () => void;
 }> = ({ open, onClose }) => {
-  const { needsInitialSetup, clearError, finishGoogleOnboarding } = useAuthStore();
+  const { user, needsInitialSetup, clearError, finishGoogleOnboarding } = useAuthStore();
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -3465,6 +4667,8 @@ const AuthModal: React.FC<{
   }, [open, clearError]);
 
   if (!open) return null;
+
+  const mustAcceptLegal = Boolean(user?.needsLegalConsent);
 
   const handleClose = () => {
     finishGoogleOnboarding();
@@ -3479,12 +4683,14 @@ const AuthModal: React.FC<{
 
   return (
     <div
-      onClick={handleClose}
+      onClick={mustAcceptLegal ? undefined : handleClose}
       className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 overflow-y-auto"
     >
       <div onClick={(e) => e.stopPropagation()} className="w-full flex justify-center">
         {needsInitialSetup ? (
           <FirstRunSetupView isModal onClose={handleClose} onSuccess={handleSuccess} />
+        ) : mustAcceptLegal ? (
+          <MandatoryLegalConsentGate isModal onLoggedOut={handleClose} />
         ) : (
           <AuthView isModal onClose={handleClose} onSuccess={handleSuccess} />
         )}
@@ -3672,7 +4878,7 @@ const ShareModal: React.FC<{
 
               <div className="flex flex-col sm:flex-row items-center gap-5 bg-slate-950/70 border border-slate-800 rounded-2xl p-4">
                 <div className="p-2.5 bg-white rounded-xl shadow-lg shrink-0">
-                  <QrCodeSvg value={shareUrl} size={156} />
+                  <QrCodeSvg value={shareUrl} size={176} />
                 </div>
                 <div className="flex-1 text-center sm:text-left">
                   <h4 className="text-sm font-bold text-white mb-1">
@@ -3846,10 +5052,22 @@ const WorkspaceSettingsModal: React.FC<{ open: boolean; onClose: () => void }> =
   const [workspaceTitle, setWorkspaceTitle] = useState('');
   const [workspaceSubtitle, setWorkspaceSubtitle] = useState('');
   const [workspaceSlug, setWorkspaceSlug] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [gClientId, setGClientId] = useState('');
   const [allowReg, setAllowReg] = useState(true);
   const [saved, setSaved] = useState(false);
+
+  const [settingsTab, setSettingsTab] = useState<'general' | 'consents'>('general');
+  const [consentsData, setConsentsData] = useState<LegalConsentsAdminResponse | null>(null);
+  const [consentsLoading, setConsentsLoading] = useState(false);
+  const [consentsErr, setConsentsErr] = useState<string | null>(null);
+
+  const [deleteSectionOpen, setDeleteSectionOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteErr, setDeleteErr] = useState<string | null>(null);
+  const [deleteSuccess, setDeleteSuccess] = useState<string | null>(null);
 
   useEffect(() => {
     if (open && user) {
@@ -3858,14 +5076,110 @@ const WorkspaceSettingsModal: React.FC<{ open: boolean; onClose: () => void }> =
       setWorkspaceTitle(user.workspaceTitle);
       setWorkspaceSubtitle(user.workspaceSubtitle);
       setWorkspaceSlug(user.workspaceSlug);
+      setCurrentPassword('');
       setNewPassword('');
       setGClientId(googleClientId || '');
       setAllowReg(allowPublicRegistration);
       setSaved(false);
+      setSettingsTab('general');
+      setConsentsErr(null);
+      setDeleteSectionOpen(false);
+      setDeletePassword('');
+      setDeleteErr(null);
+      setDeleteSuccess(null);
     }
   }, [open, user, googleClientId, allowPublicRegistration]);
 
+  const loadConsents = useCallback(async () => {
+    setConsentsLoading(true);
+    setConsentsErr(null);
+    try {
+      const data = await apiClient.getLegalConsents();
+      setConsentsData(data);
+    } catch (err: any) {
+      setConsentsErr(err?.message || 'Hukuki onam kayıtları yüklenemedi.');
+    } finally {
+      setConsentsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && user?.role === 'superadmin' && settingsTab === 'consents') {
+      void loadConsents();
+    }
+  }, [open, user?.role, settingsTab, loadConsents]);
+
   if (!open || !user) return null;
+
+  const downloadConsentsJson = () => {
+    if (!consentsData) return;
+    const blob = new Blob([JSON.stringify(consentsData, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `evraka-kvkk-onam-kayitlari-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadConsentsCsv = () => {
+    if (!consentsData) return;
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = [
+      'userId',
+      'username',
+      'email',
+      'authProvider',
+      'emailVerified',
+      'createdAt',
+      'accepted',
+      'acceptedAtUtc',
+      'acceptedAtTr',
+      'ipAddress',
+      'macAddressNote',
+      'termsVersion',
+      'kvkkVersion',
+      'termsSha256',
+      'kvkkSha256',
+      'userAgent',
+    ];
+    const rows = consentsData.users.map((u) =>
+      [
+        u.id,
+        u.username,
+        u.email || '',
+        u.authProvider,
+        u.emailVerified ? 'evet' : 'hayir',
+        u.createdAt,
+        u.legalConsent?.accepted ? 'evet' : 'hayir',
+        u.legalConsent?.acceptedAt || '',
+        u.legalConsent?.acceptedAtTr || '',
+        u.legalConsent?.ipAddress || '',
+        u.legalConsent?.macAddressNote || '',
+        u.legalConsent?.termsVersion || '',
+        u.legalConsent?.kvkkVersion || '',
+        u.legalConsent?.termsSha256 || '',
+        u.legalConsent?.kvkkSha256 || '',
+        u.legalConsent?.userAgent || '',
+      ]
+        .map(esc)
+        .join(',')
+    );
+    const csv = `\uFEFF${headers.join(',')}\n${rows.join('\n')}`;
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `evraka-kvkk-onam-kayitlari-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3876,20 +5190,46 @@ const WorkspaceSettingsModal: React.FC<{ open: boolean; onClose: () => void }> =
       workspaceTitle: workspaceTitle.trim(),
       workspaceSubtitle: workspaceSubtitle.trim(),
       workspaceSlug: workspaceSlug.trim(),
+      currentPassword: currentPassword || undefined,
       newPassword: newPassword || undefined,
       ...(user.role === 'superadmin'
         ? { googleClientId: gClientId.trim(), allowPublicRegistration: allowReg }
         : {}),
     });
     if (ok) {
+      setCurrentPassword('');
       setNewPassword('');
       setSaved(true);
     }
   };
 
+  const handleRequestDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeleteErr(null);
+    setDeleteSuccess(null);
+    if (!deletePassword) {
+      setDeleteErr('Lütfen mevcut şifrenizi girin.');
+      return;
+    }
+    setDeleteBusy(true);
+    try {
+      const res = await apiClient.requestDeleteAccount(deletePassword);
+      setDeletePassword('');
+      setDeleteSuccess(res.message);
+    } catch (err: any) {
+      setDeleteErr(err?.message || 'Hesap silme talebi oluşturulamadı.');
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
-      <div className="bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden max-h-[92vh] flex flex-col">
+      <div
+        className={`bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl w-full overflow-hidden max-h-[92vh] flex flex-col ${
+          settingsTab === 'consents' ? 'max-w-4xl' : 'max-w-lg'
+        }`}
+      >
         <div className="px-6 py-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <Settings className="w-5 h-5 text-amber-400" />
@@ -3904,7 +5244,140 @@ const WorkspaceSettingsModal: React.FC<{ open: boolean; onClose: () => void }> =
           </button>
         </div>
 
-        <form onSubmit={handleSave} className="p-6 space-y-4 overflow-y-auto">
+        {user.role === 'superadmin' && (
+          <div className="px-6 pt-3 flex items-center gap-3 border-b border-slate-800 bg-slate-950/30 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSettingsTab('general')}
+              className={`pb-2.5 px-2 text-xs font-bold border-b-2 transition-colors ${
+                settingsTab === 'general'
+                  ? 'border-amber-500 text-amber-400'
+                  : 'border-transparent text-slate-400 hover:text-white'
+              }`}
+            >
+              Hesap &amp; Masaüstü
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsTab('consents')}
+              className={`pb-2.5 px-2 text-xs font-bold border-b-2 inline-flex items-center gap-1.5 transition-colors ${
+                settingsTab === 'consents'
+                  ? 'border-amber-500 text-amber-400'
+                  : 'border-transparent text-slate-400 hover:text-white'
+              }`}
+            >
+              <Scale className="w-3.5 h-3.5" />
+              Kayıtlı Kullanıcılar &amp; KVKK Logları
+            </button>
+          </div>
+        )}
+
+        {settingsTab === 'consents' && user.role === 'superadmin' ? (
+          <div className="p-6 space-y-4 overflow-y-auto flex-1">
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 text-[11px] text-amber-200 leading-relaxed">
+              <strong>Hukuki Denetim &amp; KVKK Onam Kayıtları:</strong> Her yeni kaydın IP adresi, kesin zaman damgası, e-posta, kullanıcı adı, tarayıcı bilgisi (`User-Agent`), onayladığı sözleşme/KVKK sürümü ve SHA-256 özeti saklanır. *(HTTP/TCP-IP protokolü gereği istemci cihazın fiziksel MAC adresi teknik olarak alınamamaktadır.)*
+            </div>
+
+            {consentsErr && (
+              <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs">
+                {consentsErr}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-300">
+                Toplam Kullanıcı: <strong>{consentsData?.users.length ?? 0}</strong> • Denetim Logu Olayı:{' '}
+                <strong>{consentsData?.auditEvents.length ?? 0}</strong>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadConsents()}
+                  disabled={consentsLoading}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 border border-slate-700 inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${consentsLoading ? 'animate-spin' : ''}`} />
+                  Yenile
+                </button>
+                <button
+                  type="button"
+                  onClick={downloadConsentsCsv}
+                  disabled={!consentsData}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  CSV İndir
+                </button>
+                <button
+                  type="button"
+                  onClick={downloadConsentsJson}
+                  disabled={!consentsData}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-bold border border-slate-700 inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  JSON İndir
+                </button>
+              </div>
+            </div>
+
+            {consentsLoading && !consentsData ? (
+              <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                <span>Kayıtlar yükleniyor...</span>
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60">
+                <table className="w-full text-left text-[11px] text-slate-300">
+                  <thead className="bg-slate-950 text-slate-400 uppercase tracking-wider border-b border-slate-800">
+                    <tr>
+                      <th className="px-3 py-2.5">Kullanıcı</th>
+                      <th className="px-3 py-2.5">E-Posta</th>
+                      <th className="px-3 py-2.5">Yöntem / Durum</th>
+                      <th className="px-3 py-2.5">IP Adresi</th>
+                      <th className="px-3 py-2.5">Onay Zamanı (TR)</th>
+                      <th className="px-3 py-2.5">Sürüm</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {(consentsData?.users || []).map((u) => (
+                      <tr key={u.id} className="hover:bg-slate-900/60">
+                        <td className="px-3 py-2 font-mono font-bold text-amber-300">@{u.username}</td>
+                        <td className="px-3 py-2">{u.email || '—'}</td>
+                        <td className="px-3 py-2">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800 text-[10px] font-bold">
+                            {u.authProvider === 'google' ? 'Google' : 'E-posta'} •{' '}
+                            {u.emailVerified ? 'Doğrulandı' : 'Bekliyor'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 font-mono text-emerald-300">
+                          {u.legalConsent?.ipAddress || '—'}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          {u.legalConsent?.acceptedAtTr || new Date(u.createdAt).toLocaleString('tr-TR')}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-slate-400">
+                          {u.legalConsent?.termsVersion || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300"
+              >
+                Kapat
+              </button>
+            </div>
+          </div>
+        ) : (
+        <div className="p-6 space-y-5 overflow-y-auto">
+        <form onSubmit={handleSave} className="space-y-4">
           {error && (
             <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs">
               {error}
@@ -3991,12 +5464,29 @@ const WorkspaceSettingsModal: React.FC<{ open: boolean; onClose: () => void }> =
             </label>
             <input
               type="password"
+              minLength={newPassword ? 6 : undefined}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="Yeni şifre..."
+              placeholder="Yeni şifre (en az 6 karakter)..."
               className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-500"
             />
           </div>
+
+          {user.hasPassword !== false && newPassword.trim().length > 0 && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">
+                Mevcut Şifreniz <span className="text-amber-400">(Güvenlik Doğrulaması)</span>
+              </label>
+              <input
+                type="password"
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Değişikliği onaylamak için mevcut şifrenizi girin"
+                className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-amber-500/50 text-xs text-white focus:outline-none focus:border-amber-500"
+              />
+            </div>
+          )}
 
           {user.role === 'superadmin' && (
             <div className="pt-3 border-t border-slate-800 space-y-3">
@@ -4051,6 +5541,95 @@ const WorkspaceSettingsModal: React.FC<{ open: boolean; onClose: () => void }> =
             </button>
           </div>
         </form>
+
+        <div className="pt-4 border-t border-rose-500/25 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-[11px] font-bold text-rose-400 uppercase tracking-wider">
+                Tehlikeli Bölge — Hesap ve Veri Silme
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Kullanıcı kaydınızı, klasörlerinizi ve yüklediğiniz tüm belgeleri kalıcı olarak silebilirsiniz.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteSectionOpen((prev) => !prev);
+                setDeleteErr(null);
+              }}
+              className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 text-xs font-bold inline-flex items-center gap-1.5 transition-colors shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Tüm Verilerimi ve Kullanıcı Kaydımı Sil
+            </button>
+          </div>
+
+          {deleteSectionOpen && (
+            <div className="p-4 rounded-xl bg-rose-950/30 border border-rose-500/35 space-y-3">
+              <div className="text-[11px] text-rose-200/90 leading-relaxed flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  Bu işlem sonucunda hesabınız, tüm sanal klasörleriniz, yüklediğiniz evrak dosyaları, işaretler ve paylaşım bağlantıları kalıcı olarak silinir. Yasal yükümlülük gereği (5651 sayılı Kanun ve KVKK) güvenlik, IP/zaman damgası ve hukuki onam denetim log kayıtları muhafaza edilir.
+                </div>
+              </div>
+
+              {user.hasPassword === false ? (
+                <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs leading-relaxed">
+                  Google hesabınızla bağlandığınız için henüz yerel bir şifreniz bulunmuyor. Güvenlik doğrulaması için lütfen yukarıdaki <strong>&ldquo;Şifre Belirle&rdquo;</strong> alanından bir şifre kaydedip ardından buradan tekrar silme talebi oluşturun.
+                </div>
+              ) : !user.email ? (
+                <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs leading-relaxed">
+                  Hesabınızda kayıtlı bir e-posta adresi bulunmadığı için e-posta doğrulamalı hesap silme bağlantısı gönderilemiyor.
+                </div>
+              ) : (
+                <form onSubmit={handleRequestDeleteAccount} className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-rose-200 mb-1">
+                      Devam etmek için mevcut şifrenizi girin
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      value={deletePassword}
+                      onChange={(e) => setDeletePassword(e.target.value)}
+                      placeholder="Mevcut şifreniz"
+                      className="w-full px-3.5 py-2 rounded-xl bg-slate-950 border border-rose-500/40 text-xs text-white focus:outline-none focus:border-rose-400"
+                    />
+                  </div>
+
+                  {deleteErr && (
+                    <div className="px-3 py-2 rounded-xl bg-rose-500/20 border border-rose-500/50 text-rose-200 text-xs flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{deleteErr}</span>
+                    </div>
+                  )}
+
+                  {deleteSuccess && (
+                    <div className="px-3 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 text-xs flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                      <span>{deleteSuccess}</span>
+                    </div>
+                  )}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={deleteBusy}
+                      className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      {deleteBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                      Şifremi Doğrula ve Silme Bağlantısı Gönder
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+        </div>
+        </div>
+        )}
       </div>
     </div>
   );
@@ -4663,6 +6242,8 @@ const BenefitsSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth }) =
 );
 
 const HowItWorksSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth }) => {
+  const [demoOpen, setDemoOpen] = useState(false);
+
   const steps = [
     {
       num: '01',
@@ -4687,8 +6268,23 @@ const HowItWorksSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth })
     },
   ];
 
+  const demoManifest = [
+    { num: '01', name: 'Başvuru Dilekçesi', badge: 'PDF • İmza & Kaşe', thumb: '/assets/demo/thumb-01.webp' },
+    { num: '02', name: 'Tapu & Kimlik Beyanı', badge: 'Word • Karekod & Tapu', thumb: '/assets/demo/thumb-02.webp' },
+    { num: '03', name: 'Harç Kontrol Çizelgesi', badge: 'Excel • Ödeme Onayı', thumb: '/assets/demo/thumb-03.webp' },
+    { num: '04', name: 'Mimari Vaziyet Planı', badge: 'Katlı A3 • Mühür', thumb: '/assets/demo/thumb-04.webp' },
+    { num: '05', name: 'Teslim Taahhütnamesi', badge: 'PDF • Son Onay', thumb: '/assets/demo/thumb-05.webp' },
+  ];
+
+  const handleTryDemoClick = () => {
+    setDemoOpen(true);
+    setTimeout(() => {
+      document.getElementById('canli-demo')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
   return (
-    <section id="nasil-calisir" className="max-w-[1220px] mx-auto px-5 sm:px-8 py-8 sm:py-10">
+    <section id="nasil-calisir" className="max-w-[1220px] mx-auto px-5 sm:px-8 py-8 sm:py-10 space-y-6">
       <div
         className="rounded-[28px] p-7 sm:p-10 lg:p-12 text-[#F6F2EA] shadow-[0_24px_60px_rgba(20,35,30,0.22)] relative overflow-hidden"
         style={{
@@ -4718,10 +6314,10 @@ const HowItWorksSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth })
             <div className="pt-2">
               <button
                 type="button"
-                onClick={onOpenAuth}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-white/5 hover:bg-white/15 border border-[#DFA85B]/55 text-[#F6F2EA] text-xs font-semibold transition-colors"
+                onClick={handleTryDemoClick}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-white/5 hover:bg-white/15 border border-[#DFA85B]/55 text-[#F6F2EA] text-xs font-semibold transition-colors cursor-pointer"
               >
-                <span>Nasıl Çalışır?</span>
+                <span>Canlı Demoyu Dene</span>
                 <ArrowRight className="w-3.5 h-3.5 text-[#DFA85B]" />
               </button>
             </div>
@@ -4779,6 +6375,192 @@ const HowItWorksSection: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth })
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Sonuç: Canlı İnteraktif 3B Demo Klasörü */}
+      <div
+        id="canli-demo"
+        className="rounded-[28px] bg-[#FAF6EE] border border-[#E5DEC9] shadow-[0_20px_50px_rgba(32,42,39,0.08)] overflow-hidden"
+      >
+        <div className="p-6 sm:p-8 lg:p-9 border-b border-[#E5DEC9] flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+          <div className="space-y-2.5 max-w-2xl">
+            <div className="flex items-center gap-3">
+              <span className="text-[11px] font-bold tracking-[0.15em] uppercase text-[#9A6320]">
+                SONUÇ: CANLI İNTERAKTİF DEMO
+              </span>
+              <span aria-hidden="true" className="h-px w-10 bg-[#D8A45A]/60" />
+            </div>
+            <h3 className="font-editorial-serif text-2xl sm:text-[32px] font-normal text-[#1F2925] leading-[1.15]">
+              Açan kişi tam olarak bununla karşılaşır.
+            </h3>
+            <p className="text-xs sm:text-[14px] text-[#5C6660] leading-relaxed">
+              Beş örnek evraktan oluşan bu hayali yapı ruhsatı dosyasını sayfa sayfa çevirerek inceleyin; imza, kaşe ve A3 pafta uyarılarını canlı deneyimleyin.
+            </p>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {[
+                '5 Örnek Evrak',
+                '8 Kritik Uyarı (Kutu/Elips/Pin)',
+                'Katlanabilir A3 Pafta',
+                '3B Çevirme · Ses · Zoom',
+              ].map((pill) => (
+                <span
+                  key={pill}
+                  className="inline-flex items-center px-3 py-1 rounded-full bg-[#EFE7D6] border border-[#DFD2B8] text-[11px] font-bold text-[#2E3A34]"
+                >
+                  {pill}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <Link
+              to="/demo"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#234C43] hover:bg-[#1B3C35] text-[#FAF6EE] text-xs font-bold shadow-md transition-colors"
+            >
+              <Maximize2 className="w-3.5 h-3.5 text-[#E8BC75]" />
+              <span>Tam Ekranda Aç</span>
+            </Link>
+            <button
+              type="button"
+              onClick={onOpenAuth}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-white hover:bg-[#F3EFE6] border border-[#D5CBB8] text-[#1F2925] text-xs font-bold transition-colors cursor-pointer"
+            >
+              <span>Kendi Dosyanı Oluştur</span>
+              <ArrowRight className="w-3.5 h-3.5 text-[#9A6320]" />
+            </button>
+          </div>
+        </div>
+
+        {/* 5 Evrak Özet Şeridi */}
+        <div className="px-6 sm:px-8 py-3.5 bg-[#F4EEE1] border-b border-[#E5DEC9] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          {demoManifest.map((item) => (
+            <div
+              key={item.num}
+              className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-white/85 border border-[#E5DEC9]"
+            >
+              <span className="w-6 h-6 rounded-full bg-[#223127] text-[#E8BC75] font-bold text-[10px] flex items-center justify-center shrink-0">
+                {item.num}
+              </span>
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-bold text-[#1F2925] truncate">{item.name}</div>
+                <div className="text-[10px] text-[#6B746D] truncate">{item.badge}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* İnteraktif Sahne: Önizleme veya Canlı 3B Embed */}
+        {!demoOpen ? (
+          <div
+            className="relative px-6 sm:px-10 py-9 sm:py-11 text-center overflow-hidden"
+            style={{
+              background: 'radial-gradient(circle at 50% 25%, #233229 0%, #141B17 100%)',
+            }}
+          >
+            <div className="max-w-4xl mx-auto">
+              <div className="grid grid-cols-5 gap-2.5 sm:gap-4 items-end justify-center mb-7">
+                {demoManifest.map((item, idx) => (
+                  <div
+                    key={item.num}
+                    onClick={() => setDemoOpen(true)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setDemoOpen(true);
+                      }
+                    }}
+                    className={`group relative rounded-xl overflow-hidden bg-white shadow-[0_14px_30px_rgba(0,0,0,0.45)] border-2 transition-all duration-300 cursor-pointer hover:-translate-y-1.5 ${
+                      idx === 3
+                        ? 'border-[#DFA85B] ring-2 ring-[#DFA85B]/35'
+                        : 'border-white/20 hover:border-[#DFA85B]/75'
+                    }`}
+                  >
+                    <img
+                      src={item.thumb}
+                      alt={`${item.num}. ${item.name} örnek sayfası`}
+                      loading="lazy"
+                      decoding="async"
+                      className="w-full aspect-[210/297] object-cover block"
+                    />
+                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2 py-1.5 text-left">
+                      <span className="block text-[9px] sm:text-[10px] font-bold text-[#E8BC75]">
+                        {item.num}. Sayfa
+                      </span>
+                      <span className="hidden sm:block text-[10px] text-white/95 truncate">
+                        {item.name}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="inline-flex flex-col items-center gap-3">
+                <p className="text-xs sm:text-[13px] text-[#D9D4C8] max-w-xl leading-relaxed">
+                  Kapağı açın, sayfaları sürükleyerek çevirin, kritik nokta uyarılarını onaylayın ve 4. sayfadaki <strong className="text-[#E8BC75]">katlı A3 mimari planı</strong> sağa doğru çekerek genişletin.
+                </p>
+
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setDemoOpen(true)}
+                    className="inline-flex items-center gap-2.5 px-7 py-3.5 rounded-full text-[#1A221E] font-bold text-sm shadow-[0_12px_30px_rgba(223,168,91,0.35)] transition-all hover:brightness-105 hover:-translate-y-0.5 cursor-pointer"
+                    style={{
+                      background: 'linear-gradient(135deg, #E8BC75 0%, #CE964B 100%)',
+                    }}
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>Canlı 3B Demoyu Başlat</span>
+                  </button>
+
+                  <Link
+                    to="/demo"
+                    className="inline-flex items-center gap-2 px-5 py-3.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/20 text-[#F6F2EA] text-xs font-semibold transition-colors"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5 text-[#E8BC75]" />
+                    <span>Tam Ekranda Aç</span>
+                  </Link>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="bg-[#111622]">
+            <div className="px-4 sm:px-6 py-3 bg-[#171E2C] border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs text-slate-200">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="font-semibold">
+                  Canlı 3B Demo Aktif — Kapağa tıklayıp sayfaları çevirin, uyarıları onaylayın
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Link
+                  to="/demo"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 text-xs font-bold transition-colors"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Tam Ekran</span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => setDemoOpen(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Kapat</span>
+                </button>
+              </div>
+            </div>
+            <iframe
+              src="/demo?embed=1"
+              title="Evraka Canlı 3B İnteraktif Demo Klasörü"
+              className="w-full h-[560px] sm:h-[680px] border-0 block bg-[#111622]"
+              allow="fullscreen"
+            />
+          </div>
+        )}
       </div>
     </section>
   );
@@ -4982,7 +6764,10 @@ const AudienceAndFaqSection: React.FC = () => {
   );
 };
 
-const FinalCTAAndFooter: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth }) => (
+const FinalCTAAndFooter: React.FC<{
+  onOpenAuth: () => void;
+  onOpenLegal: (tab: 'terms' | 'kvkk') => void;
+}> = ({ onOpenAuth, onOpenLegal }) => (
   <div
     className="relative overflow-hidden text-[#F6F2EA]"
     style={{
@@ -5064,6 +6849,20 @@ const FinalCTAAndFooter: React.FC<{ onOpenAuth: () => void }> = ({ onOpenAuth })
           <a href="#sss" className="hover:text-[#E8BC75] transition-colors">
             SSS
           </a>
+          <button
+            type="button"
+            onClick={() => onOpenLegal('terms')}
+            className="hover:text-[#E8BC75] transition-colors cursor-pointer"
+          >
+            Kullanım Koşulları
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenLegal('kvkk')}
+            className="hover:text-[#E8BC75] transition-colors cursor-pointer"
+          >
+            KVKK
+          </button>
         </div>
 
         <div className="md:pl-6 md:border-l md:border-white/15 text-[11.5px] text-[#B8B2A6] text-center md:text-right">
@@ -5079,6 +6878,7 @@ export const SaaSLandingPage: React.FC = () => {
   const navigate = useNavigate();
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState(false);
+  const [footerLegalTab, setFooterLegalTab] = useState<'terms' | 'kvkk' | null>(null);
   const location = useLocation();
 
   useEffect(() => {
@@ -5137,11 +6937,20 @@ export const SaaSLandingPage: React.FC = () => {
       </main>
 
       {/* Alt Koyu Çağrı Alanı ve Footer */}
-      <FinalCTAAndFooter onOpenAuth={openAuth} />
+      <FinalCTAAndFooter
+        onOpenAuth={openAuth}
+        onOpenLegal={(tab) => setFooterLegalTab(tab)}
+      />
 
       <AuthModal
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
+      />
+
+      <LegalDocumentModal
+        open={footerLegalTab !== null}
+        initialTab={footerLegalTab || 'terms'}
+        onClose={() => setFooterLegalTab(null)}
       />
     </div>
   );
@@ -6950,7 +8759,10 @@ export const CitizenShelfPage: React.FC<{ isSharedWorkspace?: boolean }> = ({
   const { workspaceId } = useParams<{ workspaceId: string }>();
   const location = useLocation();
   const navigate = useNavigate();
+  const authUser = useAuthStore((s) => s.user);
   const isEmbed = new URLSearchParams(location.search).get('embed') === '1';
+  const fromAdminState = Boolean((location.state as { fromAdmin?: boolean } | null)?.fromAdmin);
+  const canReturnAdmin = !isEmbed && fromAdminState && Boolean(authUser || getStoredToken());
 
   const [folders, setFolders] = useState<FolderItem[]>([]);
   const [workspace, setWorkspace] = useState<PublicWorkspace | null>(null);
@@ -7005,12 +8817,23 @@ export const CitizenShelfPage: React.FC<{ isSharedWorkspace?: boolean }> = ({
 
   if (requiresPin) {
     return (
-      <PinGateCard
-        title={workspace?.workspaceTitle || 'Korumalı Masaüstü'}
-        subtitle={`${workspace?.displayName || ''} çalışma alanındaki dosyaları görmek için erişim şifresini giriniz.`}
-        error={pinError}
-        onSubmitPin={(pin) => loadWorkspace(pin)}
-      />
+      <div className="relative">
+        {canReturnAdmin && (
+          <Link
+            to="/admin"
+            className="fixed top-4 left-4 z-50 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-amber-500 text-slate-200 hover:text-slate-950 border border-white/10 font-bold text-xs shadow-xl backdrop-blur-md transition-all"
+          >
+            <ArrowLeft className="w-4 h-4 shrink-0" />
+            <span>Yönetim Paneline Dön</span>
+          </Link>
+        )}
+        <PinGateCard
+          title={workspace?.workspaceTitle || 'Korumalı Masaüstü'}
+          subtitle={`${workspace?.displayName || ''} çalışma alanındaki dosyaları görmek için erişim şifresini giriniz.`}
+          error={pinError}
+          onSubmitPin={(pin) => loadWorkspace(pin)}
+        />
+      </div>
     );
   }
 
@@ -7022,13 +8845,24 @@ export const CitizenShelfPage: React.FC<{ isSharedWorkspace?: boolean }> = ({
         <p className="text-xs text-slate-400 max-w-md">
           Bu paylaşım bağlantısı geçersiz veya yayından kaldırılmış olabilir. Lütfen bağlantı adresini kontrol ederek tekrar deneyin.
         </p>
-        <button
-          type="button"
-          onClick={() => loadWorkspace()}
-          className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors"
-        >
-          Tekrar Dene
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {canReturnAdmin && (
+            <Link
+              to="/admin"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Yönetim Paneline Dön</span>
+            </Link>
+          )}
+          <button
+            type="button"
+            onClick={() => loadWorkspace()}
+            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors"
+          >
+            Tekrar Dene
+          </button>
+        </div>
       </div>
     );
   }
@@ -7044,10 +8878,11 @@ export const CitizenShelfPage: React.FC<{ isSharedWorkspace?: boolean }> = ({
 
   const openFolderUrl = (folder: FolderItem) => {
     const suffix = isEmbed ? '?embed=1' : '';
+    const navOpts = canReturnAdmin ? { state: { fromAdmin: true } } : undefined;
     if (isSharedWorkspace && workspaceId) {
-      navigate(`/v/${workspaceId}/dosya/${folder.id}${suffix}`);
+      navigate(`/v/${workspaceId}/dosya/${folder.id}${suffix}`, navOpts);
     } else {
-      navigate(`/dosya/${folder.id}${suffix}`);
+      navigate(`/dosya/${folder.id}${suffix}`, navOpts);
     }
   };
 
@@ -7055,20 +8890,31 @@ export const CitizenShelfPage: React.FC<{ isSharedWorkspace?: boolean }> = ({
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-8">
         <div className="flex flex-col md:flex-row md:items-center justify-between mb-6 gap-4">
-          <div>
-            {workspace?.displayName && (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-bold mb-1.5">
-                <Layers className="w-3 h-3" />
-                <span>{workspace.displayName}</span>
-              </div>
+          <div className="flex flex-col items-start gap-2">
+            {canReturnAdmin && (
+              <Link
+                to="/admin"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-amber-500 text-slate-200 hover:text-slate-950 border border-slate-700 hover:border-amber-400 font-bold text-xs shadow-lg transition-all"
+              >
+                <ArrowLeft className="w-4 h-4 shrink-0" />
+                <span>Yönetim Paneline Dön</span>
+              </Link>
             )}
-            <h2 className="text-xl font-bold text-white flex items-center gap-2">
-              {!workspace?.displayName && <Layers className="w-5 h-5 text-amber-400" />}
-              {workspace?.workspaceTitle || 'Resmi Başvuru Dosyası Rehberleri'}
-            </h2>
-            {workspace?.workspaceSubtitle && (
-              <p className="text-xs text-slate-400 mt-1">{workspace.workspaceSubtitle}</p>
-            )}
+            <div>
+              {workspace?.displayName && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-bold mb-1.5">
+                  <Layers className="w-3 h-3" />
+                  <span>{workspace.displayName}</span>
+                </div>
+              )}
+              <h2 className="text-xl font-bold text-white flex items-center gap-2">
+                {!workspace?.displayName && <Layers className="w-5 h-5 text-amber-400" />}
+                {workspace?.workspaceTitle || 'Resmi Başvuru Dosyası Rehberleri'}
+              </h2>
+              {workspace?.workspaceSubtitle && (
+                <p className="text-xs text-slate-400 mt-1">{workspace.workspaceSubtitle}</p>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
@@ -7165,8 +9011,12 @@ export const CitizenShelfPage: React.FC<{ isSharedWorkspace?: boolean }> = ({
   );
 };
 
-export const CitizenViewerPage: React.FC<{ isPublicRoute?: boolean }> = ({
+export const CitizenViewerPage: React.FC<{
+  isPublicRoute?: boolean;
+  demoFolder?: FolderItem;
+}> = ({
   isPublicRoute = false,
+  demoFolder,
 }) => {
   const { folderId, workspaceId, shareToken } = useParams<{
     folderId?: string;
@@ -7190,6 +9040,7 @@ export const CitizenViewerPage: React.FC<{ isPublicRoute?: boolean }> = ({
     zoomLevel,
     isSpotlightActive,
     loadFolder,
+    loadLocalFolder,
     resetViewer,
     zoomIn,
     zoomOut,
@@ -7225,6 +9076,10 @@ export const CitizenViewerPage: React.FC<{ isPublicRoute?: boolean }> = ({
   }, []);
 
   useEffect(() => {
+    if (demoFolder) {
+      loadLocalFolder(demoFolder);
+      return () => resetViewer();
+    }
     if (identifier) {
       loadFolder(identifier, {
         isPublic: isPublicRoute || Boolean(shareToken || workspaceId),
@@ -7232,7 +9087,7 @@ export const CitizenViewerPage: React.FC<{ isPublicRoute?: boolean }> = ({
       });
     }
     return () => resetViewer();
-  }, [identifier, isPublicRoute, shareToken, workspaceId, loadFolder, resetViewer]);
+  }, [demoFolder, identifier, isPublicRoute, shareToken, workspaceId, loadFolder, loadLocalFolder, resetViewer]);
 
   useEffect(() => {
     if (!isAutoPlaying || isSpotlightActive || !folder) return;
@@ -7324,11 +9179,15 @@ export const CitizenViewerPage: React.FC<{ isPublicRoute?: boolean }> = ({
 
   // Vatandaş izolasyon kuralı:
   // - /d/:shareToken -> Sadece o dosya görüntülenir, başka ekranlara dönüş linki yok.
-  // - /v/:workspaceId/dosya/:folderId -> Yalnızca ilgili paylaşılan masaüstüne (/v/:workspaceId) döner.
+  // - /v/:workspaceId/dosya/:folderId -> Yalnızca ilgili paylaşılan masaüstüne (/v/:workspaceId) döner;
+  //   ancak admin kendi "Vatandaş Vitrinim" bağlantısından geçiş yaptıysa yönetim paneli dönüşü de sunulur.
   // - /dosya/:folderId -> Yalnızca oturum açmış dosya sahibi için yönetim paneline (/admin) döner.
-  const canReturnAdmin = !isPublicRoute && !shareToken && Boolean(authUser || getStoredToken());
-  const backTarget = workspaceId ? `/v/${workspaceId}` : canReturnAdmin ? '/admin' : null;
-  const backLabel = workspaceId ? 'Masaüstüne Dön' : 'Yönetim Paneline Dön';
+  const fromAdminState = Boolean((location.state as { fromAdmin?: boolean } | null)?.fromAdmin);
+  const canReturnAdminFromPreview =
+    !demoFolder && !isEmbed && fromAdminState && Boolean(authUser || getStoredToken());
+  const canReturnAdmin = !demoFolder && !isPublicRoute && !shareToken && Boolean(authUser || getStoredToken());
+  const backTarget = demoFolder ? '/' : workspaceId ? `/v/${workspaceId}` : canReturnAdmin ? '/admin' : null;
+  const backLabel = demoFolder ? 'Ana Sayfaya Dön' : workspaceId ? 'Masaüstüne Dön' : 'Yönetim Paneline Dön';
 
   if (error || !folder) {
     return (
@@ -7338,13 +9197,26 @@ export const CitizenViewerPage: React.FC<{ isPublicRoute?: boolean }> = ({
         <p className="text-xs text-slate-400 max-w-md">
           Bu paylaşım bağlantısı geçersiz, taslak modunda veya yayından kaldırılmış olabilir.
         </p>
-        {!isEmbed && backTarget ? (
-          <Link
-            to={backTarget}
-            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-semibold"
-          >
-            ← {backLabel}
-          </Link>
+        {!isEmbed && (backTarget || canReturnAdminFromPreview) ? (
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {backTarget && (
+              <Link
+                to={backTarget}
+                state={fromAdminState ? { fromAdmin: true } : undefined}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-semibold"
+              >
+                ← {backLabel}
+              </Link>
+            )}
+            {workspaceId && canReturnAdminFromPreview && (
+              <Link
+                to="/admin"
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold"
+              >
+                Yönetim Paneli
+              </Link>
+            )}
+          </div>
         ) : (
           identifier && (
             <button
@@ -7375,12 +9247,31 @@ export const CitizenViewerPage: React.FC<{ isPublicRoute?: boolean }> = ({
           {!isEmbed && backTarget && (
             <Link
               to={backTarget}
+              state={fromAdminState ? { fromAdmin: true } : undefined}
               title={backLabel}
               className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 rounded-xl bg-[#1e2533]/90 hover:bg-amber-500 text-slate-200 hover:text-slate-950 backdrop-blur-md border border-white/10 font-bold text-xs shadow-xl transition-all"
             >
               <ArrowLeft className="w-4 h-4 shrink-0" />
               <span>{backLabel}</span>
             </Link>
+          )}
+
+          {workspaceId && canReturnAdminFromPreview && (
+            <Link
+              to="/admin"
+              title="Yönetim Paneline Dön"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 backdrop-blur-md border border-amber-500/40 font-bold text-xs shadow-xl transition-all"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>Yönetim Paneli</span>
+            </Link>
+          )}
+
+          {demoFolder && !isEmbed && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-300 backdrop-blur-md text-xs font-bold shadow-xl">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>Örnek İnteraktif Demo</span>
+            </span>
           )}
 
           {activePage && activePage.hotspots.length > 0 && !isSpotlightActive && (
@@ -8783,9 +10674,9 @@ export const AdminLayout: React.FC = () => {
   }, [checkAuthStatus]);
 
   useEffect(() => {
-    if (user) {
+    if (user && !user.needsLegalConsent) {
       fetchFolders();
-    } else {
+    } else if (!user) {
       resetAdminState();
     }
   }, [user, fetchFolders, resetAdminState]);
@@ -8803,7 +10694,15 @@ export const AdminLayout: React.FC = () => {
     return <FirstRunSetupView />;
   }
 
-  if (!user || pendingGoogleOnboarding) {
+  if (!user) {
+    return <AuthView />;
+  }
+
+  if (user.needsLegalConsent) {
+    return <MandatoryLegalConsentGate />;
+  }
+
+  if (pendingGoogleOnboarding) {
     return <AuthView />;
   }
 
@@ -8858,6 +10757,7 @@ export const AdminLayout: React.FC = () => {
 
           <Link
             to={`/v/${user.workspaceSlug}`}
+            state={{ fromAdmin: true }}
             className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-colors"
           >
             <Eye className="w-4 h-4 text-amber-400" />
@@ -8912,10 +10812,418 @@ export const AdminLayout: React.FC = () => {
 // 11. UYGULAMA KÖKÜ VE MOUNT (APP ROOT)
 // ============================================================================
 
+const SignUpRoutePage: React.FC = () => {
+  const { user, needsInitialSetup, isInitializing, checkAuthStatus } = useAuthStore();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  useEffect(() => {
+    if (!isInitializing && user) {
+      navigate('/admin', { replace: true });
+    }
+  }, [isInitializing, user, navigate]);
+
+  if (isInitializing) {
+    return (
+      <div className="h-[100dvh] w-screen bg-slate-950 flex flex-col items-center justify-center text-slate-200 gap-3">
+        <div className="w-10 h-10 border-4 border-amber-500 border-t-transparent rounded-full animate-spin" />
+        <p className="text-xs font-semibold text-slate-400">Kayıt Sayfası Hazırlanıyor...</p>
+      </div>
+    );
+  }
+
+  if (needsInitialSetup) {
+    return <FirstRunSetupView onSuccess={() => navigate('/admin')} />;
+  }
+
+  return <AuthView initialMode="register" onSuccess={() => navigate('/admin')} />;
+};
+
+const VerifyEmailPage: React.FC = () => {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { setAuthenticatedSession } = useAuthStore();
+  const [token] = useState(
+    () => new URLSearchParams(window.location.search).get('token')?.trim() || ''
+  );
+  const [status, setStatus] = useState<'verifying' | 'success' | 'error'>('verifying');
+  const [message, setMessage] = useState('E-posta adresiniz doğrulanıyor...');
+
+  useEffect(() => {
+    if (window.location.search) {
+      window.history.replaceState(null, '', location.pathname);
+    }
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!token) {
+      setStatus('error');
+      setMessage('Doğrulama bağlantısı eksik veya geçersiz.');
+      return;
+    }
+
+    let cancelled = false;
+    apiClient
+      .verifyEmail(token)
+      .then((res) => {
+        if (cancelled) return;
+        setAuthenticatedSession(res.token, res.user);
+        setStatus('success');
+        setMessage(res.message || 'E-posta adresiniz başarıyla doğrulandı!');
+        setTimeout(() => {
+          navigate('/admin', { replace: true });
+        }, 1400);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setStatus('error');
+        setMessage(err?.message || 'Doğrulama bağlantısı geçersiz veya süresi dolmuş.');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, navigate, setAuthenticatedSession]);
+
+  return (
+    <div className="min-h-screen w-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+      <div className="max-w-md w-full rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl p-7 text-center space-y-4">
+        <div className="mx-auto w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center">
+          {status === 'verifying' && <Loader2 className="w-6 h-6 text-amber-400 animate-spin" />}
+          {status === 'success' && <CheckCircle2 className="w-6 h-6 text-emerald-400" />}
+          {status === 'error' && <AlertTriangle className="w-6 h-6 text-rose-400" />}
+        </div>
+        <h1 className="text-base font-bold text-white">
+          {status === 'verifying'
+            ? 'E-posta Doğrulanıyor'
+            : status === 'success'
+            ? 'Doğrulama Tamamlandı'
+            : 'Doğrulama Başarısız'}
+        </h1>
+        <p className="text-xs text-slate-300 leading-relaxed">{message}</p>
+        <div className="pt-2 flex flex-wrap justify-center gap-2">
+          {status === 'success' ? (
+            <Link
+              to="/admin"
+              className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs"
+            >
+              Yönetim Paneline Git →
+            </Link>
+          ) : status === 'error' ? (
+            <>
+              <Link
+                to="/admin"
+                className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs"
+              >
+                Giriş Ekranına Dön
+              </Link>
+              <Link
+                to="/"
+                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs"
+              >
+                Ana Sayfa
+              </Link>
+            </>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const ResetPasswordPage: React.FC = () => {
+  const location = useLocation();
+  const [token] = useState(
+    () => new URLSearchParams(window.location.search).get('token')?.trim() || ''
+  );
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [doneMsg, setDoneMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (window.location.search) {
+      window.history.replaceState(null, '', location.pathname);
+    }
+  }, [location.pathname]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr(null);
+    if (!token) {
+      setErr('Şifre sıfırlama bağlantısı geçersiz veya eksik.');
+      return;
+    }
+    if (newPassword.length < 6) {
+      setErr('Yeni şifre en az 6 karakter olmalıdır.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setErr('Girdiğiniz şifreler birbiriyle eşleşmiyor.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiClient.resetPassword(token, newPassword);
+      setDoneMsg(res.message);
+    } catch (e: any) {
+      setErr(e?.message || 'Şifre sıfırlanamadı.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen w-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+      <div className="max-w-md w-full rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl p-7 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400">
+              <KeyRound className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-white">Yeni Şifre Belirle</h1>
+              <p className="text-[11px] text-slate-400">Evraka Hesap Kurtarma</p>
+            </div>
+          </div>
+          <Link to="/" className="text-xs font-semibold text-slate-400 hover:text-amber-400">
+            ← Ana Sayfa
+          </Link>
+        </div>
+
+        {err && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{err}</span>
+          </div>
+        )}
+
+        {doneMsg ? (
+          <div className="space-y-4">
+            <div className="px-3.5 py-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 text-xs flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <span>{doneMsg}</span>
+            </div>
+            <Link
+              to="/admin"
+              className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center"
+            >
+              Giriş Ekranına Git
+            </Link>
+          </div>
+        ) : !token ? (
+          <div className="space-y-3">
+            <p className="text-xs text-rose-300">
+              Şifre sıfırlama bağlantısı geçersiz veya eksik görünüyor. Lütfen giriş ekranından tekrar sıfırlama isteği gönderin.
+            </p>
+            <Link
+              to="/admin"
+              className="inline-flex px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+            >
+              Giriş Ekranına Dön
+            </Link>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-3.5">
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Yeni Şifre</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="En az 6 karakter"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">
+                Yeni Şifre Tekrar
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Şifreyi tekrarlayın"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-500"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center gap-2"
+            >
+              {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+              Şifremi Güncelle
+            </button>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const DeleteAccountPage: React.FC = () => {
+  const location = useLocation();
+  const [token] = useState(
+    () => new URLSearchParams(window.location.search).get('token')?.trim() || ''
+  );
+  const [submitting, setSubmitting] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [result, setResult] = useState<{
+    deletedFolderCount: number;
+    deletedPageCount: number;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (window.location.search) {
+      window.history.replaceState(null, '', location.pathname);
+    }
+  }, [location.pathname]);
+
+  const handleConfirmDelete = async () => {
+    setErr(null);
+    if (!token) {
+      setErr('Hesap silme bağlantısı geçersiz veya eksik.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiClient.confirmDeleteAccount(token);
+      useAuthStore.getState().logout();
+      useAdminStore.getState().resetAdminState();
+      setResult({
+        deletedFolderCount: res.deletedFolderCount,
+        deletedPageCount: res.deletedPageCount,
+        message: res.message,
+      });
+    } catch (e: any) {
+      setErr(e?.message || 'Hesap ve veriler silinirken bir hata oluştu.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen w-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+      <div className="max-w-lg w-full rounded-2xl bg-slate-900 border border-rose-500/35 shadow-2xl p-7 space-y-5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/40 flex items-center justify-center text-rose-400 shrink-0">
+              <Trash2 className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-white">Kalıcı Hesap ve Veri Silme</h1>
+              <p className="text-[11px] text-slate-400">Evraka Güvenli Hesap Kapatma</p>
+            </div>
+          </div>
+          <Link to="/" className="text-xs font-semibold text-slate-400 hover:text-amber-400 shrink-0">
+            ← Ana Sayfa
+          </Link>
+        </div>
+
+        {err && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{err}</span>
+          </div>
+        )}
+
+        {result ? (
+          <div className="space-y-4">
+            <div className="px-4 py-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 text-xs space-y-1.5 leading-relaxed">
+              <div className="flex items-start gap-2 font-semibold">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{result.message}</span>
+              </div>
+              <div className="text-[11px] text-emerald-300/90 pl-6">
+                Silinen klasör: <strong>{result.deletedFolderCount}</strong> • Silinen sayfa/evrak: <strong>{result.deletedPageCount}</strong>
+              </div>
+            </div>
+            <Link
+              to="/"
+              className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center"
+            >
+              Ana Sayfaya Dön
+            </Link>
+          </div>
+        ) : !token ? (
+          <div className="space-y-3">
+            <p className="text-xs text-rose-300 leading-relaxed">
+              Hesap silme bağlantısı geçersiz veya eksik görünüyor. Lütfen yönetim panelindeki Hesap Ayarları bölümünden yeni bir silme talebi oluşturun.
+            </p>
+            <div className="flex items-center gap-2">
+              <Link
+                to="/admin"
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+              >
+                Yönetim Paneli
+              </Link>
+              <Link
+                to="/"
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200"
+              >
+                Ana Sayfa
+              </Link>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="p-4 rounded-xl bg-rose-950/35 border border-rose-500/35 text-xs text-slate-200 space-y-2 leading-relaxed">
+              <div className="font-bold text-rose-300 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>Bu işlem geri alınamaz</span>
+              </div>
+              <p>
+                Onayladığınızda kullanıcı hesabınız, tüm sanal klasörleriniz, yüklediğiniz tüm belge görselleri/PDF’ler, kritik işaretleriniz ve paylaşım bağlantılarınız sunucudan kalıcı olarak silinir.
+              </p>
+              <p className="text-slate-400">
+                5651 sayılı Kanun, KVKK ve güvenlik yükümlülükleri kapsamında yalnızca giriş/onam ve adli denetim log kayıtları muhafaza edilmeye devam eder.
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <Link
+                to="/admin"
+                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 inline-flex items-center justify-center"
+              >
+                Vazgeç ve Panele Dön
+              </Link>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                disabled={submitting}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-extrabold text-xs sm:text-sm inline-flex items-center justify-center gap-2 shadow-lg shadow-rose-900/30"
+              >
+                {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+                Evet, Hesabımı ve Tüm Verilerimi Kalıcı Olarak Sil
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const App: React.FC = () => (
   <BrowserRouter>
     <Routes>
       <Route path="/" element={<SaaSLandingPage />} />
+      <Route path="/demo" element={<CitizenViewerPage isPublicRoute={true} demoFolder={DEMO_FOLDER} />} />
+      <Route path="/kayit" element={<SignUpRoutePage />} />
+      <Route path="/signup" element={<SignUpRoutePage />} />
+      <Route path="/verify-email" element={<VerifyEmailPage />} />
+      <Route path="/reset-password" element={<ResetPasswordPage />} />
+      <Route path="/delete-account" element={<DeleteAccountPage />} />
       <Route path="/dosya/:folderId" element={<CitizenViewerPage isPublicRoute={false} />} />
       <Route path="/v/:workspaceId" element={<CitizenShelfPage isSharedWorkspace={true} />} />
       <Route

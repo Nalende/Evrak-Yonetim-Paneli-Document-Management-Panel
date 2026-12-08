@@ -211,12 +211,55 @@
       media="(min-width: 1024px)"
       fetchpriority="high"
     />
+    <style>
+      html,
+      body {
+        background-color: #020617;
+      }
+      #app-boot-splash {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #020617;
+        z-index: 9999;
+      }
+      @keyframes evrakaBootSpin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @keyframes evrakaBootFadeIn {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      #app-boot-splash .boot-ring {
+        width: 34px;
+        height: 34px;
+        border-radius: 9999px;
+        border: 3px solid rgba(245, 158, 11, 0.2);
+        border-top-color: #f59e0b;
+        animation:
+          evrakaBootSpin 0.75s linear infinite,
+          evrakaBootFadeIn 0.2s ease-out 0.12s both;
+      }
+    </style>
+    <noscript><style>#app-boot-splash { display: none !important; }</style></noscript>
     <link rel="stylesheet" href="/assets/app.css" />
     <script type="module" src="/assets/app.js"></script>
   </head>
-  <body class="bg-slate-900 text-slate-100 antialiased selection:bg-amber-500 selection:text-slate-950">
-    <!-- Pre-rendered semantic content for search crawlers & AI bots; React mounts and replaces #root in browsers -->
+  <body class="bg-slate-950 text-slate-100 antialiased selection:bg-amber-500 selection:text-slate-950">
+    <!-- Minimal boot splash shown until React mounts into #root; semantic SEO fallback is inside <noscript> -->
     <div id="root">
+      <div id="app-boot-splash" aria-hidden="true"><div class="boot-ring"></div></div>
+    </div>
+
+    <noscript>
       <main style="max-width: 860px; margin: 40px auto; padding: 24px; font-family: system-ui, sans-serif; line-height: 1.65; color: #e2e8f0;">
         <header>
           <h1>Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü ve Evrak Dizilim Rehberi</h1>
@@ -255,9 +298,6 @@
           </ul>
         </section>
       </main>
-    </div>
-
-    <noscript>
       <div style="max-width: 780px; margin: 16px auto; padding: 16px; border: 1px solid #475569; border-radius: 8px; font-family: system-ui, sans-serif; color: #f8fafc;">
         <p>Etkileşimli 3B klasör görüntüleyicisini kullanmak için tarayıcınızda JavaScript desteğini etkinleştirin. / Please enable JavaScript in your browser to interact with the 3D virtual binder viewer.</p>
       </div>

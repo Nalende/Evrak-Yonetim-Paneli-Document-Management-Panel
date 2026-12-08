@@ -4,7 +4,7 @@
 >
 > **Özet (TR):** Evrak Yönetim Paneli; belediyeler, kamu kurumları, mimarlık/mühendislik ofisleri ve kurumsal birimler için geliştirilmiş, açık kaynaklı (MIT), kendi sunucunuzda barındırılabilen etkileşimli 3B sanal başvuru klasörü, evrak dizilim rehberi, katlanabilir A3 pafta görüntüleyici ve ıslak imza/kaşe işaretleme platformudur.
 
-- **Live Platform / Canlı Demo:** https://evraka.app/
+- **Live Platform / Canlı Platform:** https://evraka.app/
 - **Concise LLM Index (`llms.txt`):** https://evraka.app/llms.txt
 - **Source Code (GitHub):** https://github.com/Nalende/Evrak-Yonetim-Paneli-Document-Management-Panel
 - **License:** MIT License (https://opensource.org/licenses/MIT)

@@ -138,6 +138,21 @@ export interface FolderItem {
   pages: PageItem[];
 }
 
+export interface LegalConsentRecord {
+  accepted: boolean;
+  acceptedAt: string;
+  acceptedAtTr: string;
+  termsVersion: string;
+  kvkkVersion: string;
+  termsSha256: string;
+  kvkkSha256: string;
+  ipAddress: string;
+  userAgent: string;
+  acceptLanguage?: string;
+  authMethod: 'email' | 'google' | 'setup';
+  macAddressNote: 'unavailable_over_http_l2';
+}
+
 export interface UserItem {
   id: string;
   username: string;
@@ -154,6 +169,14 @@ export interface UserItem {
   avatarUrl?: string;
   role: 'superadmin' | 'user';
   tokenVersion?: number;
+  emailVerified?: boolean;
+  emailVerifyTokenHash?: string;
+  emailVerifyExpiresAt?: string;
+  passwordResetTokenHash?: string;
+  passwordResetExpiresAt?: string;
+  deleteAccountTokenHash?: string;
+  deleteAccountExpiresAt?: string;
+  legalConsent?: LegalConsentRecord;
   createdAt: string;
 }
 
@@ -170,7 +193,21 @@ export interface DatabaseSchema {
   folders: FolderItem[];
 }
 
-export type SafeUser = Omit<UserItem, 'passwordHash'> & { hasPassword: boolean };
+export type SafeUser = Omit<
+  UserItem,
+  | 'passwordHash'
+  | 'emailVerifyTokenHash'
+  | 'emailVerifyExpiresAt'
+  | 'passwordResetTokenHash'
+  | 'passwordResetExpiresAt'
+  | 'deleteAccountTokenHash'
+  | 'deleteAccountExpiresAt'
+  | 'googleSub'
+> & {
+  hasPassword: boolean;
+  emailVerified: boolean;
+  needsLegalConsent: boolean;
+};
 
 export interface AuthenticatedRequest extends Request {
   authUser?: UserItem;
@@ -186,7 +223,10 @@ export type ErrorCode =
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'
   | 'CONFLICT'
-  | 'RATE_LIMITED';
+  | 'RATE_LIMITED'
+  | 'EMAIL_NOT_VERIFIED'
+  | 'CONSENT_REQUIRED'
+  | 'SERVICE_UNAVAILABLE';
 
 export class AppError extends Error {
   public readonly statusCode: number;
@@ -312,6 +352,8 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   }
 }
 
+const DUMMY_PASSWORD_HASH = hashPassword(crypto.randomBytes(24).toString('hex'));
+
 interface TokenPayload {
   sub: string;
   role: 'superadmin' | 'user';
@@ -336,7 +378,7 @@ export function signToken(user: UserItem, secret: string): string {
     role: user.role,
     tv: user.tokenVersion ?? 1,
     iat: nowSec,
-    exp: nowSec + 60 * 60 * 24 * 30, // 30 gün
+    exp: nowSec + 60 * 60 * 24 * 7, // 7 gün
   };
   const payload = base64UrlEncode(JSON.stringify(payloadObj));
   const data = `${header}.${payload}`;
@@ -349,6 +391,10 @@ export function verifyToken(token: string, secret: string): TokenPayload | null 
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     const [header, payload, sig] = parts;
+    const parsedHeader = JSON.parse(base64UrlDecode(header)) as { alg?: unknown; typ?: unknown } | null;
+    if (!parsedHeader || parsedHeader.alg !== 'HS256' || parsedHeader.typ !== 'JWT') {
+      return null;
+    }
     const data = `${header}.${payload}`;
     const expectedSig = crypto.createHmac('sha256', secret).update(data).digest('base64url');
     const sigBuf = Buffer.from(sig);
@@ -389,11 +435,41 @@ export function resolveSafeMediaPath(rootDir: string, ...parts: string[]): strin
   return resolved;
 }
 
+const LEGAL_TERMS_VERSION = '2026-12-08-v1';
+const LEGAL_KVKK_VERSION = '2026-12-08-v1';
+
+export function hasValidLegalConsent(user: Pick<UserItem, 'legalConsent'>): boolean {
+  return Boolean(
+    user.legalConsent?.accepted === true &&
+      user.legalConsent.termsVersion === LEGAL_TERMS_VERSION &&
+      user.legalConsent.kvkkVersion === LEGAL_KVKK_VERSION
+  );
+}
+
 export function sanitizeUser(user: UserItem): SafeUser {
-  const { passwordHash, ...safe } = user;
+  const {
+    passwordHash,
+    emailVerifyTokenHash,
+    emailVerifyExpiresAt,
+    passwordResetTokenHash,
+    passwordResetExpiresAt,
+    deleteAccountTokenHash,
+    deleteAccountExpiresAt,
+    googleSub,
+    ...safe
+  } = user;
+  void emailVerifyTokenHash;
+  void emailVerifyExpiresAt;
+  void passwordResetTokenHash;
+  void passwordResetExpiresAt;
+  void deleteAccountTokenHash;
+  void deleteAccountExpiresAt;
+  void googleSub;
   return {
     ...safe,
     hasPassword: Boolean(passwordHash),
+    emailVerified: user.emailVerified !== false,
+    needsLegalConsent: !hasValidLegalConsent(user),
   };
 }
 
@@ -406,6 +482,7 @@ export const DATA_DIR = path.join(STORAGE_ROOT, 'data');
 export const MEDIA_DIR = path.join(STORAGE_ROOT, 'media');
 export const FOLDERS_MEDIA_DIR = path.join(MEDIA_DIR, 'folders');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
+const CONSENT_AUDIT_PATH = path.join(DATA_DIR, 'consent-audit.jsonl');
 
 let writeQueue: Promise<void> = Promise.resolve();
 
@@ -923,6 +1000,7 @@ export async function tryConvertOfficeViaLibreOffice(
 
 function escapeXml(str: string): string {
   return str
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -1347,6 +1425,12 @@ const authRateLimiter = createRateLimiter({
   message: 'Çok fazla kimlik doğrulama denemesi yapıldı. Lütfen 15 dakika sonra tekrar deneyin.',
 });
 
+const emailActionRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: 'Çok fazla e-posta gönderim talebi yapıldı. Lütfen 15 dakika sonra tekrar deneyin.',
+});
+
 const apiRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
   max: 360,
@@ -1357,6 +1441,268 @@ const apiRateLimiter = createRateLimiter({
 const uploadFileQuotaTracker = createWeightedQuotaTracker(10 * 60 * 1000);
 const pinFailureTracker = createPinFailureTracker(12, 10 * 60 * 1000);
 const loginFailureTracker = createPinFailureTracker(15, 15 * 60 * 1000);
+const emailCooldownMap = new Map<string, number>();
+
+const LEGAL_TERMS_TEXT = `EVRAKA KULLANIM KOŞULLARI VE SORUMLULUK REDDİ SÖZLEŞMESİ
+Sürüm: ${LEGAL_TERMS_VERSION}
+
+1. HİZMETİN AMACI VE KAPSAMI
+Evraka ("Platform"), kullanıcıların PDF, Word, Excel ve görsel belgelerini 3 boyutlu sanal klasör düzeninde hazırlamasına, kritik imza/kaşe noktalarını işaretlemesine ve bağlantı/QR kod aracılığıyla paylaşmasına imkân tanıyan açık kaynaklı bir web uygulamasıdır.
+
+2. HESAP GÜVENLİĞİ VE DOĞRU BİLGİ YÜKÜMLÜLÜĞÜ
+Kullanıcı; kayıt sırasında geçerli bir e-posta adresi ve kullanıcı adı beyan etmeyi, hesabının gizliliğini korumayı ve hesabından gerçekleştirilen tüm işlemlerden bizzat sorumlu olduğunu kabul eder.
+
+3. İÇERİK, TELİF VE KVKK İHLALLERİNDE SORUMLULUK REDDİ
+Platform yalnızca teknik barındırma ve 3B görüntüleme altyapısı sunar; kullanıcıların oluşturduğu klasörleri, yüklediği evrakları ve paylaştığı içerikleri önceden hukuki denetime tabi tutmaz.
+Kullanıcıların sisteme yüklediği veya üçüncü kişilerle paylaştığı belgelerde yer alan kişisel veriler, özel nitelikli kişisel veriler, T.C. kimlik/tapu/sağlık/finans kayıtları, ticari sırlar ve telif hakları sebebiyle doğabilecek 6698 sayılı Kişisel Verilerin Korunması Kanunu (KVKK) ihlalleri ile her türlü hukuki, idari ve cezai sorumluluk münhasıran ilgili içeriği oluşturan kullanıcıya aittir. Platform işleticisi bu ihlallerden dolayı hiçbir mesuliyet kabul etmez.
+
+4. KÖTÜYE KULLANIM VE İÇERİK KALDIRMA
+Yasa dışı belge paylaşımı, üçüncü kişilerin kişisel verilerinin hukuka aykırı ifşası, zararlı dosya yükleme veya sistem güvenliğini ihlal girişimi tespit edildiğinde Platform işleticisi önceden bildirim yapmaksızın ilgili içeriği kaldırma ve hesabı askıya alma veya silme hakkını saklı tutar.
+
+5. LOG KAYITLARININ SAKLANMASI VE RESMİ MAKAMLARLA PAYLAŞIM (5651 SAYILI KANUN & CMK)
+Platform güvenliği ve mevzuata uyum amacıyla; kayıt ve kullanım sırasında oluşan gerçek IP adresi, kesin tarih-saat zaman damgası, e-posta adresi, kullanıcı adı, tarayıcı/cihaz bilgisi ve işlem log kayıtları saklanır. Resmî soruşturma, suç ihbarı veya yetkili adli makamlar ile emniyet güçlerinin usulüne uygun talebi halinde bu IP, onam ve işlem log kayıtları ilgili resmî makamlarla ve emniyet güçleriyle paylaşılabilir.`;
+
+const LEGAL_KVKK_TEXT = `6698 SAYILI KVKK KAPSAMINDA AYDINLATMA METNİ VE AÇIK RIZA / ONAM FORMU
+Sürüm: ${LEGAL_KVKK_VERSION}
+
+1. SİSTEMİN ÇALIŞMA PRENSİBİ GEREĞİ ZORUNLU VERİ İŞLEME
+Evraka platformunun temel teknik çalışma prensibi gereği; size özel bir çalışma alanı açılabilmesi, oturum güvenliğinizin sağlanması, e-posta doğrulama ve şifre sıfırlama bağlantılarının iletilmesi, dosyalarınızın size izole şekilde saklanabilmesi ve güvenlik/kötüye kullanım denetimlerinin yapılabilmesi için aşağıda belirtilen kişisel verilerinizin işlenmesi ve sunucuda muhafaza edilmesi zorunludur. Bu veriler işlenmeden sistemin teknik olarak hizmet vermesi mümkün değildir.
+
+2. İŞLENEN KİŞİSEL VERİ KATEGORİLERİ
+• Kimlik ve Hesap Bilgileri: Kullanıcı adı, ad-soyad/unvan, çalışma alanı başlığı.
+• İletişim Bilgileri: E-posta adresi (hesap doğrulama ve şifre sıfırlama amacıyla).
+• Güvenlik ve İşlem Kayıtları: Tek yönlü kriptografik şifre özeti (scrypt), gerçek istemci IP adresi, UTC/yerel zaman damgası, tarayıcı/cihaz bilgisi (User-Agent), kabul edilen metin sürümleri ve SHA-256 doğrulama özetleri. (Not: TCP/IP protokolü gereği istemci cihazın fiziksel MAC adresi HTTP üzerinden teknik olarak alınamamaktadır.)
+• Kullanıcı İçerikleri: Sisteme kendi iradenizle yüklediğiniz klasör ve belge sayfaları.
+
+3. VERİLERİN İŞLENME AMAÇLARI VE AKTARIMI
+Verileriniz; üyelik ve kimlik doğrulama süreçlerinin yürütülmesi, e-posta onayı ve şifre sıfırlama gönderimleri, sistem ve sunucu güvenliğinin sağlanması, 5651 sayılı Kanun ve yasal yükümlülüklerin yerine getirilmesi amaçlarıyla işlenir. Verileriniz üçüncü taraflara reklam veya pazarlama amacıyla kesinlikle satılmaz veya aktarılmaz; yalnızca e-posta iletimi için yetkilendirilmiş işlem e-posta altyapısı üzerinden alıcıya iletilir ve yasal zorunluluk halinde yetkili adli makamlar/emniyet güçleri ile paylaşılabilir.
+
+4. İLGİLİ KİŞİNİN HAKLARI (KVKK MADDE 11)
+6698 sayılı KVKK'nın 11. maddesi uyarınca; kişisel verilerinizin işlenip işlenmediğini öğrenme, bilgi talep etme, düzeltilmesini veya yasal saklama yükümlülükleri saklı kalmak kaydıyla silinmesini isteme haklarına sahipsiniz.
+
+5. ONAY BEYANI
+Kayıt kutucuğunu işaretleyerek yukarıdaki Aydınlatma Metnini ve Kullanım Koşullarını okuduğunuzu, hesap ve log verilerinizin sistemin çalışması için zorunlu olarak işlenmesini, kendi yüklediğiniz dosyalardan kaynaklanabilecek KVKK sorumluluğunun tarafınıza ait olduğunu ve gerekli yasal durumlarda IP/log kayıtlarınızın emniyet güçleri ile paylaşılabileceğini kabul ve beyan etmiş sayılırsınız.`;
+
+const LEGAL_TERMS_SHA256 = crypto.createHash('sha256').update(LEGAL_TERMS_TEXT, 'utf8').digest('hex');
+const LEGAL_KVKK_SHA256 = crypto.createHash('sha256').update(LEGAL_KVKK_TEXT, 'utf8').digest('hex');
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function createOneTimeToken(): { rawToken: string; tokenHash: string } {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  return { rawToken, tokenHash: sha256Hex(rawToken) };
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildLegalConsent(req: Request, authMethod: 'email' | 'google' | 'setup'): LegalConsentRecord {
+  const now = new Date();
+  const acceptedAtTr = new Intl.DateTimeFormat('tr-TR', {
+    dateStyle: 'short',
+    timeStyle: 'medium',
+    timeZone: 'Europe/Istanbul',
+  }).format(now);
+  return {
+    accepted: true,
+    acceptedAt: now.toISOString(),
+    acceptedAtTr,
+    termsVersion: LEGAL_TERMS_VERSION,
+    kvkkVersion: LEGAL_KVKK_VERSION,
+    termsSha256: LEGAL_TERMS_SHA256,
+    kvkkSha256: LEGAL_KVKK_SHA256,
+    ipAddress: getClientIp(req),
+    userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 300),
+    acceptLanguage: req.headers['accept-language']
+      ? String(req.headers['accept-language']).slice(0, 120)
+      : undefined,
+    authMethod,
+    macAddressNote: 'unavailable_over_http_l2',
+  };
+}
+
+async function appendConsentAuditLog(entry: Record<string, unknown>): Promise<void> {
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    const line = JSON.stringify({
+      ...entry,
+      loggedAt: new Date().toISOString(),
+    });
+    await fs.appendFile(CONSENT_AUDIT_PATH, `${line}\n`, { encoding: 'utf-8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      await fs.chmod(CONSENT_AUDIT_PATH, 0o600).catch(() => {});
+    }
+  } catch (err) {
+    console.warn('[AUDIT] Onam kaydı dosyasına yazılamadı:', err);
+  }
+}
+
+function isEmailServiceConfigured(): boolean {
+  return Boolean(process.env.RESEND_API_KEY?.trim());
+}
+
+const configuredCorsOrigins = new Set(
+  (process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean)
+);
+
+const configuredAllowedHosts = new Set<string>(['evraka.app', 'www.evraka.app']);
+for (const origin of configuredCorsOrigins) {
+  try {
+    configuredAllowedHosts.add(new URL(origin).host.toLowerCase());
+  } catch {
+    // ignore invalid CORS_ORIGIN entry
+  }
+}
+
+function getPublicBaseUrl(req: Request): string {
+  const configured = process.env.PUBLIC_BASE_URL?.trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  const protoHeader = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim().toLowerCase();
+  const rawProto = protoHeader || req.protocol || 'https';
+  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+  const host = (req.get('host') || '').trim().toLowerCase();
+  if (
+    host &&
+    /^[a-z0-9.-]+(:\d{1,5})?$/i.test(host) &&
+    (/^(localhost|127\.0\.0\.1)(:\d{1,5})?$/i.test(host) || configuredAllowedHosts.has(host))
+  ) {
+    return `${proto}://${host}`;
+  }
+  return 'https://evraka.app';
+}
+
+function checkEmailCooldown(key: string, cooldownMs = 60_000): boolean {
+  const now = Date.now();
+  const last = emailCooldownMap.get(key);
+  if (last && now - last < cooldownMs) {
+    return false;
+  }
+  emailCooldownMap.set(key, now);
+  trimTrackerMap(emailCooldownMap);
+  return true;
+}
+
+async function sendTransactionalEmail(opts: {
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+}): Promise<void> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  if (!apiKey) {
+    throw new AppError(
+      'SERVICE_UNAVAILABLE',
+      'E-posta gönderim servisi henüz yapılandırılmamış. Lütfen sistem yöneticisine başvurun veya Google ile giriş yapın.',
+      503
+    );
+  }
+  const from = process.env.MAIL_FROM?.trim() || 'Evraka <noreply@evraka.app>';
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from,
+      to: [opts.to],
+      subject: opts.subject,
+      html: opts.html,
+      text: opts.text,
+    }),
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    console.error('[MAIL] Resend API hata:', res.status, errText.slice(0, 300));
+    throw new AppError(
+      'SERVICE_UNAVAILABLE',
+      'Doğrulama e-postası gönderilirken bir hata oluştu. Lütfen biraz sonra tekrar deneyin.',
+      503
+    );
+  }
+}
+
+function buildVerificationEmailContent(username: string, verifyUrl: string): {
+  subject: string;
+  html: string;
+  text: string;
+} {
+  const safeUser = escapeHtml(username);
+  const safeUrl = escapeHtml(verifyUrl);
+  return {
+    subject: 'Evraka — E-posta Adresinizi Doğrulayın',
+    text: `Merhaba ${username},\n\nEvraka hesabınızı aktifleştirmek için aşağıdaki doğrulama bağlantısına tıklayın (24 saat geçerlidir):\n${verifyUrl}\n\nBu işlemi siz yapmadıysanız bu e-postayı görmezden gelebilirsiniz.`,
+    html: `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;background:#0f172a;color:#e2e8f0;border-radius:16px;">
+      <h2 style="margin:0 0 12px;color:#fbbf24;">Evraka — E-posta Doğrulama</h2>
+      <p style="margin:0 0 16px;line-height:1.6;">Merhaba <strong>${safeUser}</strong>,</p>
+      <p style="margin:0 0 20px;line-height:1.6;">Evraka hesabınızı onaylamak ve yönetim paneline giriş yapabilmek için aşağıdaki düğmeye tıklayın:</p>
+      <p style="margin:24px 0;"><a href="${safeUrl}" style="display:inline-block;padding:12px 24px;background:#f59e0b;color:#0f172a;font-weight:bold;text-decoration:none;border-radius:10px;">E-posta Adresimi Doğrula</a></p>
+      <p style="margin:0 0 8px;font-size:12px;color:#94a3b8;">Düğme çalışmazsa bu bağlantıyı tarayıcınıza yapıştırın (24 saat geçerlidir):</p>
+      <p style="margin:0 0 16px;font-size:12px;word-break:break-all;color:#cbd5e1;">${safeUrl}</p>
+      <p style="margin:0;font-size:12px;color:#64748b;">Bu kaydı siz oluşturmadıysanız bu e-postayı görmezden gelebilirsiniz.</p>
+    </div>`,
+  };
+}
+
+function buildPasswordResetEmailContent(username: string, resetUrl: string): {
+  subject: string;
+  html: string;
+  text: string;
+} {
+  const safeUser = escapeHtml(username);
+  const safeUrl = escapeHtml(resetUrl);
+  return {
+    subject: 'Evraka — Şifre Sıfırlama Talebi',
+    text: `Merhaba ${username},\n\nEvraka hesabınız için şifre sıfırlama talebi alındı. Yeni şifre belirlemek için aşağıdaki bağlantıya tıklayın (1 saat geçerlidir):\n${resetUrl}\n\nBu talebi siz yapmadıysanız güvenle yoksayabilirsiniz; mevcut şifreniz değişmeyecektir.`,
+    html: `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;background:#0f172a;color:#e2e8f0;border-radius:16px;">
+      <h2 style="margin:0 0 12px;color:#fbbf24;">Evraka — Şifre Sıfırlama</h2>
+      <p style="margin:0 0 16px;line-height:1.6;">Merhaba <strong>${safeUser}</strong>,</p>
+      <p style="margin:0 0 20px;line-height:1.6;">Hesabınız için şifre sıfırlama talebi aldık. Yeni şifrenizi belirlemek için aşağıdaki düğmeye tıklayın:</p>
+      <p style="margin:24px 0;"><a href="${safeUrl}" style="display:inline-block;padding:12px 24px;background:#f59e0b;color:#0f172a;font-weight:bold;text-decoration:none;border-radius:10px;">Yeni Şifre Belirle</a></p>
+      <p style="margin:0 0 8px;font-size:12px;color:#94a3b8;">Düğme çalışmazsa bu bağlantıyı tarayıcınıza yapıştırın (1 saat geçerlidir):</p>
+      <p style="margin:0 0 16px;font-size:12px;word-break:break-all;color:#cbd5e1;">${safeUrl}</p>
+      <p style="margin:0;font-size:12px;color:#64748b;">Bu talebi siz yapmadıysanız şifreniz değiştirilmeden güvende kalır.</p>
+    </div>`,
+  };
+}
+
+function buildDeleteAccountEmailContent(username: string, deleteUrl: string): {
+  subject: string;
+  html: string;
+  text: string;
+} {
+  const safeUser = escapeHtml(username);
+  const safeUrl = escapeHtml(deleteUrl);
+  return {
+    subject: 'Evraka — Hesap ve Veri Silme Onayı',
+    text: `Merhaba ${username},\n\nEvraka hesabınızı ve yüklediğiniz tüm verileri kalıcı olarak silmek için bir talep oluşturuldu.\n\nBu bağlantıya tıklayıp işlemi onayladığınızda:\n• Kullanıcı hesabınız, tüm klasörleriniz, yüklediğiniz belgeler, işaretler ve paylaşım bağlantıları kalıcı olarak silinir (geri alınamaz).\n• 5651 sayılı Kanun, KVKK ve güvenlik yükümlülükleri gereğince giriş/onam ve adli denetim log kayıtları silinmez ve muhafaza edilir.\n\nSilme onay bağlantısı (30 dakika geçerlidir):\n${deleteUrl}\n\nBu talebi siz oluşturmadıysanız bu e-postayı yoksayın ve güvenliğiniz için şifrenizi değiştirin.`,
+    html: `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;background:#0f172a;color:#e2e8f0;border-radius:16px;border:1px solid #334155;">
+      <h2 style="margin:0 0 12px;color:#fb7185;">Evraka — Kalıcı Hesap ve Veri Silme Onayı</h2>
+      <p style="margin:0 0 14px;line-height:1.6;">Merhaba <strong>${safeUser}</strong>,</p>
+      <p style="margin:0 0 14px;line-height:1.6;">Hesabınızı, klasörlerinizi ve yüklediğiniz tüm belgeleri silmek için bir talep aldık.</p>
+      <div style="margin:0 0 18px;padding:12px 14px;background:#1e293b;border-left:3px solid #fb7185;border-radius:8px;font-size:13px;line-height:1.55;">
+        <div><strong>• Kalıcı olarak silinecekler:</strong> Kullanıcı kaydınız, tüm sanal klasörleriniz, yüklediğiniz evrak sayfaları, işaretler ve paylaşım bağlantıları.</div>
+        <div style="margin-top:6px;"><strong>• Yasal olarak korunan kayıtlar:</strong> 5651 sayılı Kanun ve KVKK gereğince erişim/güvenlik ve hukuki onam denetim log kayıtları muhafaza edilmeye devam eder.</div>
+      </div>
+      <p style="margin:22px 0;"><a href="${safeUrl}" style="display:inline-block;padding:12px 24px;background:#e11d48;color:#ffffff;font-weight:bold;text-decoration:none;border-radius:10px;">Hesap Silme Onay Sayfasına Git</a></p>
+      <p style="margin:0 0 8px;font-size:12px;color:#94a3b8;">Düğme çalışmazsa bu bağlantıyı tarayıcınıza yapıştırın (30 dakika geçerlidir):</p>
+      <p style="margin:0 0 16px;font-size:12px;word-break:break-all;color:#cbd5e1;">${safeUrl}</p>
+      <p style="margin:0;font-size:12px;color:#64748b;">Bu talebi siz oluşturmadıysanız bağlantıya tıklamayın ve şifrenizi hemen değiştirin.</p>
+    </div>`,
+  };
+}
 
 function extractBearerToken(req: Request): string | null {
   const auth = req.headers.authorization;
@@ -1393,6 +1739,20 @@ async function requireAuth(req: AuthenticatedRequest, _res: Response, next: Next
   } catch (err) {
     next(err);
   }
+}
+
+function requireLegalConsent(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
+  const user = req.authUser;
+  if (!user || !hasValidLegalConsent(user)) {
+    return next(
+      new AppError(
+        'CONSENT_REQUIRED',
+        'Devam edebilmek için Kullanım Koşulları ve KVKK Onam Formunu onaylamanız gerekir.',
+        403
+      )
+    );
+  }
+  next();
 }
 
 function getProvidedPin(req: Request): string {
@@ -1509,6 +1869,18 @@ function toPublicWorkspace(owner: UserItem) {
 
 const authRouter = Router();
 
+authRouter.get('/legal', (_req, res) => {
+  res.json({
+    termsVersion: LEGAL_TERMS_VERSION,
+    kvkkVersion: LEGAL_KVKK_VERSION,
+    termsSha256: LEGAL_TERMS_SHA256,
+    kvkkSha256: LEGAL_KVKK_SHA256,
+    termsText: LEGAL_TERMS_TEXT,
+    kvkkText: LEGAL_KVKK_TEXT,
+    emailConfigured: isEmailServiceConfigured(),
+  });
+});
+
 authRouter.get('/status', async (req, res, next) => {
   try {
     const db = await readDb();
@@ -1537,7 +1909,7 @@ authRouter.post('/setup', authRateLimiter, async (req, res, next) => {
         .max(60, 'Kullanıcı adı en fazla 60 karakter olabilir.'),
       password: z
         .string()
-        .min(4, 'Şifre en az 4 karakter olmalıdır.')
+        .min(6, 'Şifre en az 6 karakter olmalıdır.')
         .max(100, 'Şifre en fazla 100 karakter olabilir.'),
       displayName: z
         .string()
@@ -1585,6 +1957,8 @@ authRouter.post('/setup', authRateLimiter, async (req, res, next) => {
         authProvider: 'local',
         role: 'superadmin',
         tokenVersion: 1,
+        emailVerified: true,
+        legalConsent: buildLegalConsent(req, 'setup'),
         createdAt: now,
       };
 
@@ -1642,9 +2016,22 @@ authRouter.post('/login', authRateLimiter, async (req, res, next) => {
         (u.email && u.email.toLowerCase() === identifier)
     );
 
-    if (!user || !user.passwordHash || !verifyPassword(parsed.data.password, user.passwordHash)) {
+    const passwordValid =
+      user && user.passwordHash
+        ? verifyPassword(parsed.data.password, user.passwordHash)
+        : (verifyPassword(parsed.data.password, DUMMY_PASSWORD_HASH), false);
+
+    if (!user || !user.passwordHash || !passwordValid) {
       loginFailureTracker.recordFailure(acctKey);
       throw new AppError('UNAUTHORIZED', 'Kullanıcı adı veya şifre hatalı.', 401);
+    }
+
+    if (user.emailVerified === false) {
+      throw new AppError(
+        'EMAIL_NOT_VERIFIED',
+        'E-posta adresiniz henüz doğrulanmamış. Lütfen gelen kutunuzdaki (veya gereksiz klasöründeki) doğrulama bağlantısına tıklayın.',
+        403
+      );
     }
 
     loginFailureTracker.reset(acctKey);
@@ -1664,21 +2051,41 @@ authRouter.post('/register', authRateLimiter, async (req, res, next) => {
         .string()
         .trim()
         .min(3, 'Kullanıcı adı en az 3 karakter olmalıdır.')
-        .max(60),
+        .max(40, 'Kullanıcı adı en fazla 40 karakter olabilir.')
+        .regex(
+          /^[a-zA-Z0-9._-]+$/,
+          'Kullanıcı adı yalnızca harf, rakam, nokta, tire ve alt çizgi içerebilir.'
+        ),
+      email: z
+        .string()
+        .trim()
+        .email('Geçerli bir e-posta adresi giriniz.')
+        .max(140, 'E-posta adresi çok uzun.'),
       password: z
         .string()
-        .min(4, 'Şifre en az 4 karakter olmalıdır.')
-        .max(100),
+        .min(6, 'Şifre en az 6 karakter olmalıdır.')
+        .max(100, 'Şifre en fazla 100 karakter olabilir.'),
       displayName: z
         .string()
         .trim()
-        .min(2, 'Kurum veya Ad Soyad en az 2 karakter olmalıdır.')
-        .max(100),
-      email: z.string().trim().email('Geçerli bir e-posta adresi giriniz.').optional().or(z.literal('')),
+        .min(2, 'Ad Soyad veya Kurum adı en az 2 karakter olmalıdır.')
+        .max(100)
+        .optional()
+        .or(z.literal('')),
       workspaceTitle: z.string().trim().min(2).max(120).optional(),
+      acceptedTerms: z.literal(true, {
+        errorMap: () => ({
+          message: 'Kayıt olmak için Kullanım Koşullarını onaylamanız zorunludur.',
+        }),
+      }),
+      acceptedKvkk: z.literal(true, {
+        errorMap: () => ({
+          message: 'Kayıt olmak için KVKK Aydınlatma ve Onam Formunu onaylamanız zorunludur.',
+        }),
+      }),
     });
 
-    const parsed = schema.safeParse(req.body);
+    const parsed = schema.safeParse(req.body ?? {});
     if (!parsed.success) {
       throw new AppError(
         'VALIDATION_ERROR',
@@ -1687,7 +2094,19 @@ authRouter.post('/register', authRateLimiter, async (req, res, next) => {
       );
     }
 
-    const result = await mutateDb((db) => {
+    if (!isEmailServiceConfigured()) {
+      throw new AppError(
+        'SERVICE_UNAVAILABLE',
+        'E-posta doğrulama servisi henüz aktif edilmedi. Lütfen Google ile giriş yapın veya sistem yöneticisine başvurun.',
+        503
+      );
+    }
+
+    const { rawToken, tokenHash } = createOneTimeToken();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const consentRecord = buildLegalConsent(req, 'email');
+
+    const created = await mutateDb((db) => {
       if (db.users.length > 0 && !db.settings.allowPublicRegistration) {
         throw new AppError(
           'FORBIDDEN',
@@ -1697,12 +2116,13 @@ authRouter.post('/register', authRateLimiter, async (req, res, next) => {
       }
 
       const normalizedUsername = parsed.data.username.toLowerCase();
-      const normalizedEmail = parsed.data.email ? parsed.data.email.toLowerCase() : undefined;
+      const normalizedEmail = parsed.data.email.toLowerCase();
+      const finalDisplayName = parsed.data.displayName?.trim() || parsed.data.username.trim();
 
       const exists = db.users.some(
         (u) =>
           u.username.toLowerCase() === normalizedUsername ||
-          (normalizedEmail && u.email && u.email.toLowerCase() === normalizedEmail)
+          (u.email && u.email.toLowerCase() === normalizedEmail)
       );
       if (exists) {
         throw new AppError(
@@ -1718,17 +2138,21 @@ authRouter.post('/register', authRateLimiter, async (req, res, next) => {
         id: userId,
         username: normalizedUsername,
         email: normalizedEmail,
-        displayName: parsed.data.displayName,
+        displayName: finalDisplayName,
         workspaceTitle:
-          parsed.data.workspaceTitle || `${parsed.data.displayName} — Dosya Rehberleri`,
+          parsed.data.workspaceTitle || `${finalDisplayName} — 3D Dosya Rehberleri`,
         workspaceSubtitle:
           'Başvuru öncesinde fiziksel dosya dizilimini ve kritik uyarıları inceleyin.',
-        workspaceSlug: generateUniqueWorkspaceSlug(parsed.data.displayName, db.users),
+        workspaceSlug: generateUniqueWorkspaceSlug(finalDisplayName, db.users),
         shareToken: createWorkspaceShareToken(),
         passwordHash: hashPassword(parsed.data.password),
         authProvider: 'local',
         role: isFirst ? 'superadmin' : 'user',
         tokenVersion: 1,
+        emailVerified: false,
+        emailVerifyTokenHash: tokenHash,
+        emailVerifyExpiresAt: expiresAt,
+        legalConsent: consentRecord,
         createdAt: new Date().toISOString(),
       };
 
@@ -1739,13 +2163,296 @@ authRouter.post('/register', authRateLimiter, async (req, res, next) => {
         }
       }
 
+      return { user: newUser };
+    });
+
+    const verifyUrl = `${getPublicBaseUrl(req)}/verify-email?token=${encodeURIComponent(rawToken)}`;
+    const mail = buildVerificationEmailContent(created.user.username, verifyUrl);
+
+    try {
+      await sendTransactionalEmail({
+        to: created.user.email!,
+        subject: mail.subject,
+        html: mail.html,
+        text: mail.text,
+      });
+    } catch (mailErr) {
+      // E-posta gönderilemezse doğrulanmamış yetim kullanıcı kaydını geri al
+      await mutateDb((db) => {
+        db.users = db.users.filter((u) => u.id !== created.user.id);
+      }).catch(() => {});
+      throw mailErr;
+    }
+
+    await appendConsentAuditLog({
+      event: 'user_registered_email',
+      userId: created.user.id,
+      username: created.user.username,
+      email: created.user.email,
+      ...consentRecord,
+    });
+
+    res.status(201).json({
+      requiresEmailVerification: true,
+      email: created.user.email,
+      message:
+        'Kayıt oluşturuldu! Doğrulama bağlantısı e-posta adresinize gönderildi. Lütfen e-postanızı onaylayın.',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/verify-email', authRateLimiter, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      token: z.string().trim().min(32, 'Geçersiz doğrulama bağlantısı.').max(128),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Geçersiz doğrulama bağlantısı.',
+        400
+      );
+    }
+
+    const tokenHash = sha256Hex(parsed.data.token);
+    const nowIso = new Date().toISOString();
+
+    const result = await mutateDb((db) => {
+      const user = db.users.find(
+        (u) =>
+          u.emailVerifyTokenHash &&
+          safeCompareString(u.emailVerifyTokenHash, tokenHash) &&
+          u.emailVerifyExpiresAt &&
+          u.emailVerifyExpiresAt > nowIso
+      );
+      if (!user) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Doğrulama bağlantısı geçersiz veya süresi dolmuş. Lütfen yeni doğrulama e-postası isteyin.',
+          400
+        );
+      }
+
+      user.emailVerified = true;
+      delete user.emailVerifyTokenHash;
+      delete user.emailVerifyExpiresAt;
+
       const secret = getEffectiveJwtSecret(db.settings.jwtSecret);
-      const token = signToken(newUser, secret);
-      return { token, user: sanitizeUser(newUser), rawUser: newUser, secret };
+      const token = signToken(user, secret);
+      return { token, user: sanitizeUser(user), rawUser: user, secret };
+    });
+
+    await appendConsentAuditLog({
+      event: 'email_verified',
+      userId: result.rawUser.id,
+      username: result.rawUser.username,
+      email: result.rawUser.email,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 300),
     });
 
     grantOwnerMediaCookie(req, res, result.rawUser, result.secret);
-    res.status(201).json({ token: result.token, user: result.user });
+    res.json({
+      token: result.token,
+      user: result.user,
+      message: 'E-posta adresiniz başarıyla doğrulandı!',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/resend-verification', emailActionRateLimiter, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      email: z.string().trim().email('Geçerli bir e-posta adresi giriniz.').max(140),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Geçerli bir e-posta adresi giriniz.',
+        400
+      );
+    }
+
+    if (!isEmailServiceConfigured()) {
+      throw new AppError(
+        'SERVICE_UNAVAILABLE',
+        'E-posta doğrulama servisi henüz aktif edilmedi.',
+        503
+      );
+    }
+
+    const normalizedEmail = parsed.data.email.toLowerCase();
+    const genericMsg =
+      'Bu e-posta adresi doğrulanmamış bir hesaba aitse yeni doğrulama bağlantısı gönderildi.';
+
+    if (!checkEmailCooldown(`verify:${normalizedEmail}`, 60_000)) {
+      res.json({ message: genericMsg });
+      return;
+    }
+
+    const { rawToken, tokenHash } = createOneTimeToken();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+    const target = await mutateDb((db) => {
+      const user = db.users.find(
+        (u) => u.email && u.email.toLowerCase() === normalizedEmail && u.emailVerified === false
+      );
+      if (!user) return null;
+      user.emailVerifyTokenHash = tokenHash;
+      user.emailVerifyExpiresAt = expiresAt;
+      return { username: user.username, email: user.email! };
+    });
+
+    if (target) {
+      const verifyUrl = `${getPublicBaseUrl(req)}/verify-email?token=${encodeURIComponent(rawToken)}`;
+      const mail = buildVerificationEmailContent(target.username, verifyUrl);
+      await sendTransactionalEmail({
+        to: target.email,
+        subject: mail.subject,
+        html: mail.html,
+        text: mail.text,
+      });
+    }
+
+    res.json({ message: genericMsg });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/forgot-password', emailActionRateLimiter, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      email: z.string().trim().email('Geçerli bir e-posta adresi giriniz.').max(140),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Geçerli bir e-posta adresi giriniz.',
+        400
+      );
+    }
+
+    if (!isEmailServiceConfigured()) {
+      throw new AppError(
+        'SERVICE_UNAVAILABLE',
+        'Şifre sıfırlama e-posta servisi henüz aktif edilmedi.',
+        503
+      );
+    }
+
+    const normalizedEmail = parsed.data.email.toLowerCase();
+    const genericMsg =
+      'Bu e-posta adresi sistemde kayıtlıysa şifre sıfırlama bağlantısı gönderildi. Lütfen gelen kutunuzu (ve gereksiz klasörünü) kontrol edin.';
+
+    if (!checkEmailCooldown(`reset:${normalizedEmail}`, 60_000)) {
+      res.json({ message: genericMsg });
+      return;
+    }
+
+    const { rawToken, tokenHash } = createOneTimeToken();
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+
+    const target = await mutateDb((db) => {
+      const user = db.users.find((u) => u.email && u.email.toLowerCase() === normalizedEmail);
+      if (!user) return null;
+      user.passwordResetTokenHash = tokenHash;
+      user.passwordResetExpiresAt = expiresAt;
+      return { id: user.id, username: user.username, email: user.email! };
+    });
+
+    if (target) {
+      const resetUrl = `${getPublicBaseUrl(req)}/reset-password?token=${encodeURIComponent(rawToken)}`;
+      const mail = buildPasswordResetEmailContent(target.username, resetUrl);
+      await sendTransactionalEmail({
+        to: target.email,
+        subject: mail.subject,
+        html: mail.html,
+        text: mail.text,
+      });
+      await appendConsentAuditLog({
+        event: 'password_reset_requested',
+        userId: target.id,
+        username: target.username,
+        email: target.email,
+        ipAddress: getClientIp(req),
+        userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 300),
+      });
+    }
+
+    res.json({ message: genericMsg });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/reset-password', authRateLimiter, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      token: z.string().trim().min(32, 'Geçersiz şifre sıfırlama bağlantısı.').max(128),
+      newPassword: z
+        .string()
+        .min(6, 'Yeni şifre en az 6 karakter olmalıdır.')
+        .max(100, 'Şifre en fazla 100 karakter olabilir.'),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Geçersiz şifre sıfırlama talebi.',
+        400
+      );
+    }
+
+    const tokenHash = sha256Hex(parsed.data.token);
+    const nowIso = new Date().toISOString();
+
+    const updated = await mutateDb((db) => {
+      const user = db.users.find(
+        (u) =>
+          u.passwordResetTokenHash &&
+          safeCompareString(u.passwordResetTokenHash, tokenHash) &&
+          u.passwordResetExpiresAt &&
+          u.passwordResetExpiresAt > nowIso
+      );
+      if (!user) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Şifre sıfırlama bağlantısı geçersiz veya süresi dolmuş.',
+          400
+        );
+      }
+
+      user.passwordHash = hashPassword(parsed.data.newPassword);
+      user.tokenVersion = (user.tokenVersion ?? 1) + 1;
+      user.emailVerified = true;
+      delete user.passwordResetTokenHash;
+      delete user.passwordResetExpiresAt;
+      delete user.emailVerifyTokenHash;
+      delete user.emailVerifyExpiresAt;
+
+      return { id: user.id, username: user.username, email: user.email };
+    });
+
+    await appendConsentAuditLog({
+      event: 'password_reset_completed',
+      userId: updated.id,
+      username: updated.username,
+      email: updated.email,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 300),
+    });
+
+    res.json({
+      message: 'Şifreniz başarıyla sıfırlandı. Yeni şifrenizle giriş yapabilirsiniz.',
+    });
   } catch (err) {
     next(err);
   }
@@ -1853,8 +2560,16 @@ async function resolveGoogleAccessTokenProfile(
   }
 }
 
-authRouter.post('/google/config', authRateLimiter, async (req, res, next) => {
+authRouter.post('/google/config', requireAuth, authRateLimiter, async (req: AuthenticatedRequest, res, next) => {
   try {
+    if (!req.authUser || req.authUser.role !== 'superadmin') {
+      throw new AppError(
+        'FORBIDDEN',
+        'Google Client ID yalnızca sistem yöneticisi tarafından değiştirilebilir.',
+        403
+      );
+    }
+
     const schema = z.object({
       googleClientId: z
         .string()
@@ -1881,19 +2596,7 @@ authRouter.post('/google/config', authRateLimiter, async (req, res, next) => {
       );
     }
 
-    const caller = await (async () => {
-      const db = await readDb();
-      return resolveOptionalUser(req, db);
-    })();
-
     const result = await mutateDb((db) => {
-      if (getEffectiveGoogleClientId(db.settings.googleClientId) && (!caller || caller.role !== 'superadmin')) {
-        throw new AppError(
-          'FORBIDDEN',
-          'Google Client ID yalnızca sistem yöneticisi tarafından değiştirilebilir.',
-          403
-        );
-      }
       db.settings.googleClientId = cleanId;
       return { googleClientId: getEffectiveGoogleClientId(db.settings.googleClientId) };
     });
@@ -1909,6 +2612,8 @@ authRouter.post('/google', authRateLimiter, async (req, res, next) => {
     const schema = z.object({
       credential: z.string().min(10).optional(),
       accessToken: z.string().min(10).optional(),
+      acceptedTerms: z.boolean().optional(),
+      acceptedKvkk: z.boolean().optional(),
     });
 
     const parsed = schema.safeParse(req.body ?? {});
@@ -1944,11 +2649,10 @@ authRouter.post('/google', authRateLimiter, async (req, res, next) => {
 
     const result = await mutateDb((db) => {
       const normalizedEmail = profile.email.toLowerCase();
-      let user = db.users.find(
-        (u) =>
-          (u.googleSub && u.googleSub === profile.sub) ||
-          (u.email && u.email.toLowerCase() === normalizedEmail)
-      );
+      let user =
+        db.users.find((u) => u.googleSub && u.googleSub === profile.sub) ||
+        db.users.find((u) => u.email && u.email.toLowerCase() === normalizedEmail);
+      let isNewGoogleUser = false;
 
       if (!user) {
         if (db.users.length > 0 && !db.settings.allowPublicRegistration) {
@@ -1959,6 +2663,15 @@ authRouter.post('/google', authRateLimiter, async (req, res, next) => {
           );
         }
 
+        if (parsed.data.acceptedTerms !== true || parsed.data.acceptedKvkk !== true) {
+          throw new AppError(
+            'CONSENT_REQUIRED',
+            'Yeni hesap oluşturmak için Kullanım Koşulları ve KVKK Onam Formunu onaylamanız zorunludur.',
+            400
+          );
+        }
+
+        isNewGoogleUser = true;
         const isFirst = db.users.length === 0;
         const userId = createUserId();
         const emailPrefix = normalizedEmail.split('@')[0] || profile.name;
@@ -1977,6 +2690,8 @@ authRouter.post('/google', authRateLimiter, async (req, res, next) => {
           avatarUrl: profile.picture,
           role: isFirst ? 'superadmin' : 'user',
           tokenVersion: 1,
+          emailVerified: true,
+          legalConsent: buildLegalConsent(req, 'google'),
           createdAt: new Date().toISOString(),
         };
         db.users.push(user);
@@ -1987,15 +2702,45 @@ authRouter.post('/google', authRateLimiter, async (req, res, next) => {
           }
         }
       } else {
+        if (user.googleSub && user.googleSub !== profile.sub) {
+          throw new AppError(
+            'FORBIDDEN',
+            'Bu e-posta adresi başka bir Google hesabına bağlı.',
+            403
+          );
+        }
+        // Doğrulanmamış ön-kayıt üzerinden Google hesabı ele geçirme (pre-hijacking) önlemi
+        if (user.emailVerified === false && !user.googleSub) {
+          delete user.passwordHash;
+          delete user.passwordResetTokenHash;
+          delete user.passwordResetExpiresAt;
+          delete user.deleteAccountTokenHash;
+          delete user.deleteAccountExpiresAt;
+          user.tokenVersion = (user.tokenVersion ?? 1) + 1;
+          user.authProvider = 'google';
+        }
         user.googleSub = user.googleSub || profile.sub;
         user.email = user.email || normalizedEmail;
+        user.emailVerified = true;
+        delete user.emailVerifyTokenHash;
+        delete user.emailVerifyExpiresAt;
         if (profile.picture) user.avatarUrl = profile.picture;
       }
 
       const secret = getEffectiveJwtSecret(db.settings.jwtSecret);
       const token = signToken(user, secret);
-      return { token, user: sanitizeUser(user), rawUser: user, secret };
+      return { token, user: sanitizeUser(user), rawUser: user, secret, isNewGoogleUser };
     });
+
+    if (result.isNewGoogleUser && result.rawUser.legalConsent) {
+      await appendConsentAuditLog({
+        event: 'user_registered_google',
+        userId: result.rawUser.id,
+        username: result.rawUser.username,
+        email: result.rawUser.email,
+        ...result.rawUser.legalConsent,
+      });
+    }
 
     grantOwnerMediaCookie(req, res, result.rawUser, result.secret);
     res.json({ token: result.token, user: result.user });
@@ -2004,9 +2749,349 @@ authRouter.post('/google', authRateLimiter, async (req, res, next) => {
   }
 });
 
+authRouter.post('/accept-legal', requireAuth, authRateLimiter, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const schema = z.object({
+      acceptedTerms: z.literal(true, {
+        errorMap: () => ({ message: 'Kullanım Koşullarını onaylamanız zorunludur.' }),
+      }),
+      acceptedKvkk: z.literal(true, {
+        errorMap: () => ({ message: 'KVKK Aydınlatma Metni ve Onam Formunu onaylamanız zorunludur.' }),
+      }),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        'CONSENT_REQUIRED',
+        parsed.error.issues[0]?.message || 'Kullanım Koşulları ve KVKK Onam Formu onaylanmalıdır.',
+        400
+      );
+    }
+
+    const userId = req.authUser!.id;
+    const result = await mutateDb((db) => {
+      const targetUser = db.users.find((u) => u.id === userId);
+      if (!targetUser) {
+        throw new AppError('NOT_FOUND', 'Kullanıcı hesabı bulunamadı.', 404);
+      }
+      const consentMethod: 'google' | 'email' =
+        targetUser.authProvider === 'google' ? 'google' : 'email';
+      targetUser.legalConsent = buildLegalConsent(req, consentMethod);
+      return {
+        user: sanitizeUser(targetUser),
+        rawUser: targetUser,
+      };
+    });
+
+    if (result.rawUser.legalConsent) {
+      await appendConsentAuditLog({
+        event: 'legal_consent_accepted',
+        userId: result.rawUser.id,
+        username: result.rawUser.username,
+        email: result.rawUser.email,
+        ...result.rawUser.legalConsent,
+      });
+    }
+
+    res.json({
+      user: result.user,
+      message: 'Kullanım Koşulları ve KVKK onamınız kaydedildi.',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/logout', async (req, res, next) => {
+  try {
+    const dbSnap = await readDb();
+    const bearerUser = resolveOptionalUser(req, dbSnap);
+    if (bearerUser) {
+      await mutateDb((db) => {
+        const target = db.users.find((u) => u.id === bearerUser.id);
+        if (target) {
+          target.tokenVersion = (target.tokenVersion ?? 1) + 1;
+        }
+      });
+    }
+
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const clearParts = [
+      `${MEDIA_GRANT_COOKIE}=`,
+      'Path=/media',
+      'Max-Age=0',
+      'HttpOnly',
+      'SameSite=Lax',
+    ];
+    if (isHttps) clearParts.push('Secure');
+    res.setHeader('Set-Cookie', clearParts.join('; '));
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post(
+  '/request-delete-account',
+  requireAuth,
+  authRateLimiter,
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const schema = z.object({
+        password: z
+          .string()
+          .min(1, 'Hesap silme talebi için mevcut şifrenizi girmelisiniz.')
+          .max(200),
+      });
+      const parsed = schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          parsed.error.issues[0]?.message || 'Geçerli şifre girmelisiniz.',
+          400
+        );
+      }
+
+      const authUser = req.authUser!;
+      const ip = getClientIp(req);
+      const failKey = `del:${authUser.id}:${ip}`;
+      if (loginFailureTracker.isBlocked(failKey)) {
+        throw new AppError(
+          'RATE_LIMITED',
+          'Çok fazla hatalı şifre denemesi yapıldı. Lütfen 15 dakika sonra tekrar deneyin.',
+          429
+        );
+      }
+
+      const db = await readDb();
+      const user = db.users.find((u) => u.id === authUser.id);
+      if (!user) {
+        throw new AppError('NOT_FOUND', 'Kullanıcı hesabı bulunamadı.', 404);
+      }
+
+      if (
+        user.role === 'superadmin' &&
+        db.users.filter((u) => u.role === 'superadmin').length <= 1
+      ) {
+        throw new AppError(
+          'FORBIDDEN',
+          'Sistemdeki son ana yönetici (superadmin) hesabı silinemez.',
+          403
+        );
+      }
+
+      if (!user.email || !user.email.includes('@')) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Hesabınızda kayıtlı e-posta adresi bulunmadığı için silme onay bağlantısı gönderilemiyor.',
+          400
+        );
+      }
+
+      if (!user.passwordHash) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Google hesabınız için henüz yerel bir şifre belirlenmemiş. Lütfen önce Hesap Ayarları bölümündeki "Şifre Belirle" alanından bir şifre kaydedip ardından hesap silme talebi oluşturun.',
+          400
+        );
+      }
+
+      if (!verifyPassword(parsed.data.password, user.passwordHash)) {
+        loginFailureTracker.recordFailure(failKey);
+        throw new AppError('UNAUTHORIZED', 'Girdiğiniz şifre hatalı.', 401);
+      }
+      loginFailureTracker.reset(failKey);
+
+      if (!isEmailServiceConfigured()) {
+        throw new AppError(
+          'SERVICE_UNAVAILABLE',
+          'E-posta gönderim servisi şu anda kullanılamıyor.',
+          503
+        );
+      }
+
+      if (!checkEmailCooldown(`delete:${user.id}`, 60_000)) {
+        throw new AppError(
+          'RATE_LIMITED',
+          'Hesap silme bağlantısı yakın zamanda gönderildi. Yeni istek için lütfen 1 dakika bekleyin.',
+          429
+        );
+      }
+
+      const { rawToken, tokenHash } = createOneTimeToken();
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+      await mutateDb((mutDb) => {
+        const target = mutDb.users.find((u) => u.id === user.id);
+        if (!target) {
+          throw new AppError('NOT_FOUND', 'Kullanıcı hesabı bulunamadı.', 404);
+        }
+        target.deleteAccountTokenHash = tokenHash;
+        target.deleteAccountExpiresAt = expiresAt;
+      });
+
+      const deleteUrl = `${getPublicBaseUrl(req)}/delete-account?token=${encodeURIComponent(rawToken)}`;
+      const emailContent = buildDeleteAccountEmailContent(user.username, deleteUrl);
+
+      try {
+        await sendTransactionalEmail({
+          to: user.email,
+          ...emailContent,
+        });
+      } catch (err) {
+        await mutateDb((mutDb) => {
+          const target = mutDb.users.find((u) => u.id === user.id);
+          if (target && target.deleteAccountTokenHash === tokenHash) {
+            delete target.deleteAccountTokenHash;
+            delete target.deleteAccountExpiresAt;
+          }
+        }).catch(() => {});
+        throw err;
+      }
+
+      await appendConsentAuditLog({
+        event: 'account_deletion_requested',
+        userId: user.id,
+        username: user.username,
+        email: user.email,
+        ipAddress: ip,
+        userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 300),
+        expiresAt,
+      });
+
+      res.json({
+        message:
+          'Hesap ve veri silme onay bağlantısı kayıtlı e-posta adresinize gönderildi. Bağlantı 30 dakika geçerlidir.',
+        email: user.email,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+authRouter.post('/confirm-delete-account', authRateLimiter, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      token: z.string().trim().min(20, 'Geçersiz silme bağlantısı.').max(200),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message || 'Geçersiz hesap silme bağlantısı.',
+        400
+      );
+    }
+
+    const tokenHash = sha256Hex(parsed.data.token);
+    const result = await mutateDb((db) => {
+      const targetUser = db.users.find(
+        (u) => u.deleteAccountTokenHash && safeCompareString(u.deleteAccountTokenHash, tokenHash)
+      );
+      if (!targetUser) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Hesap silme bağlantısı geçersiz veya daha önce kullanılmış.',
+          400
+        );
+      }
+
+      if (
+        !targetUser.deleteAccountExpiresAt ||
+        new Date(targetUser.deleteAccountExpiresAt).getTime() < Date.now()
+      ) {
+        delete targetUser.deleteAccountTokenHash;
+        delete targetUser.deleteAccountExpiresAt;
+        return { expired: true as const };
+      }
+
+      if (
+        targetUser.role === 'superadmin' &&
+        db.users.filter((u) => u.role === 'superadmin').length <= 1
+      ) {
+        throw new AppError(
+          'FORBIDDEN',
+          'Sistemdeki son ana yönetici (superadmin) hesabı silinemez.',
+          403
+        );
+      }
+
+      const ownedFolders = db.folders.filter((f) => f.ownerId === targetUser.id);
+      const ownedFolderIds = ownedFolders.map((f) => f.id);
+      const deletedPageCount = ownedFolders.reduce((sum, f) => sum + f.pages.length, 0);
+
+      db.folders = db.folders.filter((f) => f.ownerId !== targetUser.id);
+      db.users = db.users.filter((u) => u.id !== targetUser.id);
+
+      return {
+        expired: false as const,
+        userId: targetUser.id,
+        username: targetUser.username,
+        email: targetUser.email || null,
+        authProvider: targetUser.authProvider,
+        legalConsent: targetUser.legalConsent || null,
+        ownedFolderIds,
+        deletedFolderCount: ownedFolders.length,
+        deletedPageCount,
+      };
+    });
+
+    if (result.expired) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Hesap silme bağlantısının süresi dolmuş (30 dakika). Lütfen hesap ayarlarından yeniden talep oluşturun.',
+        400
+      );
+    }
+
+    for (const folderId of result.ownedFolderIds) {
+      const safeFolderId = assertSafePathSegment(folderId, 'klasör kimliği');
+      const folderMediaPath = resolveSafeMediaPath(FOLDERS_MEDIA_DIR, safeFolderId);
+      await fs.rm(folderMediaPath, { recursive: true, force: true }).catch(() => {});
+    }
+
+    await appendConsentAuditLog({
+      event: 'account_deleted',
+      userId: result.userId,
+      username: result.username,
+      email: result.email,
+      authProvider: result.authProvider,
+      ipAddress: getClientIp(req),
+      userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 300),
+      deletedFolderCount: result.deletedFolderCount,
+      deletedPageCount: result.deletedPageCount,
+      originalLegalConsent: result.legalConsent,
+      retentionNote: '5651_ve_kvkk_yasal_saklama_log_korundu',
+      deletedAt: new Date().toISOString(),
+    });
+
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const clearParts = [
+      `${MEDIA_GRANT_COOKIE}=`,
+      'Path=/media',
+      'Max-Age=0',
+      'HttpOnly',
+      'SameSite=Lax',
+    ];
+    if (isHttps) clearParts.push('Secure');
+    res.setHeader('Set-Cookie', clearParts.join('; '));
+
+    res.json({
+      success: true,
+      deletedFolderCount: result.deletedFolderCount,
+      deletedPageCount: result.deletedPageCount,
+      message:
+        'Hesabınız, tüm klasörleriniz ve yüklediğiniz evraklar kalıcı olarak silindi. Yasal yükümlülük gereği yalnızca güvenlik ve hukuki onam denetim kayıtları muhafaza edilmektedir.',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 const workspaceRouter = Router();
 
-workspaceRouter.patch('/settings', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+workspaceRouter.patch('/settings', requireAuth, requireLegalConsent, async (req: AuthenticatedRequest, res, next) => {
   try {
     const schema = z.object({
       username: z
@@ -2020,7 +3105,8 @@ workspaceRouter.patch('/settings', requireAuth, async (req: AuthenticatedRequest
       workspaceSubtitle: z.string().trim().max(240).optional(),
       workspaceSlug: z.string().trim().min(2).max(60).optional(),
       workspacePin: z.string().trim().max(24).optional(),
-      newPassword: z.string().min(4, 'Yeni şifre en az 4 karakter olmalıdır.').max(100).optional().or(z.literal('')),
+      currentPassword: z.string().max(200).optional(),
+      newPassword: z.string().min(6, 'Yeni şifre en az 6 karakter olmalıdır.').max(100).optional().or(z.literal('')),
       googleClientId: z.string().trim().max(200).optional(),
       allowPublicRegistration: z.boolean().optional(),
     });
@@ -2082,6 +3168,24 @@ workspaceRouter.patch('/settings', requireAuth, async (req: AuthenticatedRequest
       }
       let nextToken: string | undefined;
       if (parsed.data.newPassword) {
+        if (user.passwordHash) {
+          const pwFailKey = `pwchg:${authUserId}:${getClientIp(req)}`;
+          if (loginFailureTracker.isBlocked(pwFailKey)) {
+            throw new AppError(
+              'RATE_LIMITED',
+              'Çok fazla hatalı mevcut şifre denemesi yapıldı. Lütfen 15 dakika sonra tekrar deneyin.',
+              429
+            );
+          }
+          if (
+            !parsed.data.currentPassword ||
+            !verifyPassword(parsed.data.currentPassword, user.passwordHash)
+          ) {
+            loginFailureTracker.recordFailure(pwFailKey);
+            throw new AppError('UNAUTHORIZED', 'Mevcut şifreniz doğrulanamadı.', 401);
+          }
+          loginFailureTracker.reset(pwFailKey);
+        }
         user.passwordHash = hashPassword(parsed.data.newPassword);
         user.tokenVersion = (user.tokenVersion ?? 1) + 1;
         nextToken = signToken(user, getEffectiveJwtSecret(db.settings.jwtSecret));
@@ -2370,7 +3474,7 @@ foldersRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res, next)
   }
 });
 
-foldersRouter.put('/reorder', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+foldersRouter.put('/reorder', requireAuth, requireLegalConsent, async (req: AuthenticatedRequest, res, next) => {
   try {
     const schema = z.object({ folderIds: z.array(z.string().min(1)) });
     const parsed = schema.safeParse(req.body);
@@ -2440,7 +3544,7 @@ foldersRouter.get('/:folderId', requireAuth, async (req: AuthenticatedRequest, r
   }
 });
 
-foldersRouter.post('/', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+foldersRouter.post('/', requireAuth, requireLegalConsent, async (req: AuthenticatedRequest, res, next) => {
   try {
     const schema = z.object({
       title: z.string().trim().min(1).max(80).optional(),
@@ -2488,7 +3592,7 @@ foldersRouter.post('/', requireAuth, async (req: AuthenticatedRequest, res, next
   }
 });
 
-foldersRouter.patch('/:folderId', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+foldersRouter.patch('/:folderId', requireAuth, requireLegalConsent, async (req: AuthenticatedRequest, res, next) => {
   try {
     const schema = z.object({
       title: z
@@ -2539,7 +3643,7 @@ foldersRouter.patch('/:folderId', requireAuth, async (req: AuthenticatedRequest,
   }
 });
 
-foldersRouter.delete('/:folderId', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+foldersRouter.delete('/:folderId', requireAuth, requireLegalConsent, async (req: AuthenticatedRequest, res, next) => {
   try {
     const folderId = assertSafePathSegment(String(req.params.folderId || ''), 'klasör kimliği');
     const ownerId = req.authUser!.id;
@@ -2572,28 +3676,52 @@ foldersRouter.delete('/:folderId', requireAuth, async (req: AuthenticatedRequest
 
 const pagesRouter = Router({ mergeParams: true });
 
+const UPLOAD_TMP_DIR = path.join(os.tmpdir(), 'evraka_uploads');
+fsSync.mkdirSync(UPLOAD_TMP_DIR, { recursive: true, mode: 0o700 });
+
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fsSync.mkdirSync(UPLOAD_TMP_DIR, { recursive: true, mode: 0o700 });
+      cb(null, UPLOAD_TMP_DIR);
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `${Date.now()}_${crypto.randomBytes(16).toString('hex')}`);
+    },
+  }),
   limits: {
     fileSize: MAX_UPLOAD_FILE_BYTES_BASE,
     files: MAX_FILES_PER_UPLOAD_BASE,
   },
 });
 
+function sanitizeFileName(name: string): string {
+  const cleaned = String(name || 'belge')
+    .replace(/[\x00-\x1F\x7F\u202A-\u202E\u2066-\u2069]/g, '')
+    .trim();
+  return (cleaned || 'belge').slice(0, 180);
+}
+
 function decodeMulterFileName(name: string): string {
   try {
-    return Buffer.from(name, 'latin1').toString('utf8');
+    return sanitizeFileName(Buffer.from(name, 'latin1').toString('utf8'));
   } catch {
-    return name;
+    return sanitizeFileName(name);
   }
 }
 
-pagesRouter.post('/', requireAuth, upload.array('files', MAX_FILES_PER_UPLOAD_BASE), async (req: AuthenticatedRequest, res, next) => {
+async function cleanupMulterTempFiles(files: Array<Express.Multer.File | undefined>): Promise<void> {
+  await Promise.all(
+    files.map((f) => (f?.path ? fs.unlink(f.path).catch(() => {}) : Promise.resolve()))
+  );
+}
+
+pagesRouter.post('/', requireAuth, requireLegalConsent, upload.array('files', MAX_FILES_PER_UPLOAD_BASE), async (req: AuthenticatedRequest, res, next) => {
+  const files = (req.files as Express.Multer.File[]) || [];
   try {
     const { folderId: rawFolderId } = req.params as Record<string, string>;
     const folderId = assertSafePathSegment(rawFolderId, 'klasör kimliği');
     const ownerId = req.authUser!.id;
-    const files = (req.files as Express.Multer.File[]) || [];
     if (files.length === 0) {
       throw new AppError('VALIDATION_ERROR', 'Lütfen yüklenecek en az bir evrak seçiniz.', 400);
     }
@@ -2668,9 +3796,10 @@ pagesRouter.post('/', requireAuth, upload.array('files', MAX_FILES_PER_UPLOAD_BA
     try {
       for (const file of files) {
         const originalName = decodeMulterFileName(file.originalname);
+        const fileBuffer = file.buffer ?? (await fs.readFile(file.path));
         const ingested = await ingestDocumentToPageImages(
           folderId,
-          file.buffer,
+          fileBuffer,
           originalName,
           createPageId,
           limits
@@ -2742,10 +3871,12 @@ pagesRouter.post('/', requireAuth, upload.array('files', MAX_FILES_PER_UPLOAD_BA
     });
   } catch (err) {
     next(err);
+  } finally {
+    await cleanupMulterTempFiles(files);
   }
 });
 
-pagesRouter.put('/reorder', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+pagesRouter.put('/reorder', requireAuth, requireLegalConsent, async (req: AuthenticatedRequest, res, next) => {
   try {
     const { folderId } = req.params as Record<string, string>;
     const ownerId = req.authUser!.id;
@@ -2792,13 +3923,13 @@ pagesRouter.put('/reorder', requireAuth, async (req: AuthenticatedRequest, res, 
   }
 });
 
-pagesRouter.post('/:pageId/replace', requireAuth, upload.single('file'), async (req: AuthenticatedRequest, res, next) => {
+pagesRouter.post('/:pageId/replace', requireAuth, requireLegalConsent, upload.single('file'), async (req: AuthenticatedRequest, res, next) => {
+  const file = req.file;
   try {
     const { folderId: rawFolderId, pageId: rawPageId } = req.params as Record<string, string>;
     const folderId = assertSafePathSegment(rawFolderId, 'klasör kimliği');
     const pageId = assertSafePathSegment(rawPageId, 'sayfa kimliği');
     const ownerId = req.authUser!.id;
-    const file = req.file;
     if (!file) {
       throw new AppError('VALIDATION_ERROR', 'Lütfen değiştirilecek yeni belgeyi seçiniz.', 400);
     }
@@ -2842,10 +3973,11 @@ pagesRouter.post('/:pageId/replace', requireAuth, upload.single('file'), async (
     }
 
     const originalName = decodeMulterFileName(file.originalname);
+    const fileBuffer = file.buffer ?? (await fs.readFile(file.path));
     let isFirst = true;
     const ingested = await ingestDocumentToPageImages(
       folderId,
-      file.buffer,
+      fileBuffer,
       originalName,
       () => {
         if (isFirst) {
@@ -2862,58 +3994,78 @@ pagesRouter.post('/:pageId/replace', requireAuth, upload.single('file'), async (
       thumbnailUrl: existingPage.thumbnailUrl,
     };
 
-    const updatedFolder = await mutateDb((db) => {
-      const folder = db.folders.find((f) => f.id === folderId);
-      if (!folder) {
-        throw new AppError('NOT_FOUND', 'Klasör bulunamadı.', 404);
-      }
-      folder.pages.sort((a, b) => a.orderIndex - b.orderIndex);
-      const targetIdx = folder.pages.findIndex((p) => p.id === pageId);
-      if (targetIdx === -1) {
-        throw new AppError('NOT_FOUND', 'Sayfa bulunamadı.', 404);
-      }
+    let updatedFolder: FolderItem;
+    try {
+      updatedFolder = await mutateDb((db) => {
+        const folder = db.folders.find((f) => f.id === folderId);
+        if (!folder) {
+          throw new AppError('NOT_FOUND', 'Klasör bulunamadı.', 404);
+        }
+        if (folder.ownerId !== ownerId) {
+          throw new AppError('FORBIDDEN', 'Bu klasörü düzenleme yetkiniz yok.', 403);
+        }
+        if (folder.pages.length + (ingested.length - 1) > limits.maxPagesPerFolder) {
+          throw new AppError(
+            'FILE_TOO_LARGE',
+            `Bir klasörde en fazla ${limits.maxPagesPerFolder} sayfa bulunabilir.`,
+            413
+          );
+        }
+        folder.pages.sort((a, b) => a.orderIndex - b.orderIndex);
+        const targetIdx = folder.pages.findIndex((p) => p.id === pageId);
+        if (targetIdx === -1) {
+          throw new AppError('NOT_FOUND', 'Sayfa bulunamadı.', 404);
+        }
 
-      const first = ingested[0];
-      const current = folder.pages[targetIdx];
-      current.imageUrl = first.processed.imageUrl;
-      current.thumbnailUrl = first.processed.thumbnailUrl;
-      current.naturalWidth = first.processed.naturalWidth;
-      current.naturalHeight = first.processed.naturalHeight;
-      current.sourceFileName = originalName;
+        const first = ingested[0];
+        const current = folder.pages[targetIdx];
+        current.imageUrl = first.processed.imageUrl;
+        current.thumbnailUrl = first.processed.thumbnailUrl;
+        current.naturalWidth = first.processed.naturalWidth;
+        current.naturalHeight = first.processed.naturalHeight;
+        current.sourceFileName = originalName;
 
-      if (ingested.length > 1) {
-        const now = new Date().toISOString();
-        const extraPages: PageItem[] = ingested.slice(1).map((extra) => ({
-          id: extra.pageId,
-          orderIndex: 0,
-          imageUrl: extra.processed.imageUrl,
-          thumbnailUrl: extra.processed.thumbnailUrl,
-          naturalWidth: extra.processed.naturalWidth,
-          naturalHeight: extra.processed.naturalHeight,
-          paperSize: current.paperSize,
-          sourceFileName: originalName,
-          hotspots: [],
-          createdAt: now,
-        }));
-        folder.pages.splice(targetIdx + 1, 0, ...extraPages);
-      }
+        if (ingested.length > 1) {
+          const now = new Date().toISOString();
+          const extraPages: PageItem[] = ingested.slice(1).map((extra) => ({
+            id: extra.pageId,
+            orderIndex: 0,
+            imageUrl: extra.processed.imageUrl,
+            thumbnailUrl: extra.processed.thumbnailUrl,
+            naturalWidth: extra.processed.naturalWidth,
+            naturalHeight: extra.processed.naturalHeight,
+            paperSize: current.paperSize,
+            sourceFileName: originalName,
+            hotspots: [],
+            createdAt: now,
+          }));
+          folder.pages.splice(targetIdx + 1, 0, ...extraPages);
+        }
 
-      folder.pages.forEach((p, idx) => {
-        p.orderIndex = idx;
+        folder.pages.forEach((p, idx) => {
+          p.orderIndex = idx;
+        });
+        folder.updatedAt = new Date().toISOString();
+        return folder;
       });
-      folder.updatedAt = new Date().toISOString();
-      return folder;
-    });
+    } catch (err) {
+      await Promise.all(
+        ingested.map((item) => deletePageMediaFiles(item.processed.imageUrl, item.processed.thumbnailUrl))
+      );
+      throw err;
+    }
 
     await deletePageMediaFiles(oldMedia.imageUrl, oldMedia.thumbnailUrl);
 
     res.json({ folder: updatedFolder });
   } catch (err) {
     next(err);
+  } finally {
+    await cleanupMulterTempFiles([file]);
   }
 });
 
-pagesRouter.patch('/:pageId', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+pagesRouter.patch('/:pageId', requireAuth, requireLegalConsent, async (req: AuthenticatedRequest, res, next) => {
   try {
     const { folderId, pageId } = req.params as Record<string, string>;
     const ownerId = req.authUser!.id;
@@ -2968,7 +4120,7 @@ pagesRouter.patch('/:pageId', requireAuth, async (req: AuthenticatedRequest, res
   }
 });
 
-pagesRouter.delete('/:pageId', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+pagesRouter.delete('/:pageId', requireAuth, requireLegalConsent, async (req: AuthenticatedRequest, res, next) => {
   try {
     const { folderId, pageId } = req.params as Record<string, string>;
     const ownerId = req.authUser!.id;
@@ -3024,13 +4176,16 @@ app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 
-  const isEmbed = req.query.embed === '1';
+  const isPublicEmbedPath = /^\/(demo|d\/[a-zA-Z0-9_-]+|v\/[a-zA-Z0-9_-]+(\/dosya\/[a-zA-Z0-9_-]+)?)$/.test(
+    req.path
+  );
+  const isEmbed = req.query.embed === '1' && isPublicEmbedPath;
   if (!isEmbed) {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   }
 
   const frameAncestors = isEmbed
-    ? "frame-ancestors 'self' https: http:;"
+    ? "frame-ancestors 'self' https: http://localhost:* http://127.0.0.1:*;"
     : "frame-ancestors 'self';";
   res.setHeader(
     'Content-Security-Policy',
@@ -3045,41 +4200,39 @@ app.use((req, res, next) => {
       "frame-src 'self' https://accounts.google.com",
       "object-src 'none'",
       "base-uri 'self'",
+      "form-action 'self'",
       frameAncestors,
     ].join('; ')
   );
   next();
 });
 
-const configuredCorsOrigins = new Set(
-  (process.env.CORS_ORIGIN || '')
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean)
-);
 app.use(
   cors((req, callback) => {
     const origin = req.header('Origin');
     if (!origin) {
-      callback(null, { origin: true });
+      callback(null, { origin: true, credentials: false });
       return;
     }
     if (
       configuredCorsOrigins.has(origin) ||
       /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
     ) {
-      callback(null, { origin: true });
+      callback(null, { origin: true, credentials: false });
       return;
     }
     try {
       const originHost = new URL(origin).host.toLowerCase();
-      const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)
-        ?.split(',')[0]
-        ?.trim()
-        ?.toLowerCase();
+      const configuredBase = process.env.PUBLIC_BASE_URL?.trim();
       const reqHost = (req.headers.host || '').trim().toLowerCase();
-      if (originHost && (originHost === forwardedHost || originHost === reqHost)) {
-        callback(null, { origin: true });
+      const publicBaseHost = configuredBase ? new URL(configuredBase).host.toLowerCase() : '';
+      const allowedHost =
+        originHost &&
+        (configuredAllowedHosts.has(originHost) ||
+          (publicBaseHost && originHost === publicBaseHost) ||
+          (!configuredBase && originHost === reqHost));
+      if (allowedHost) {
+        callback(null, { origin: true, credentials: false });
         return;
       }
     } catch {
@@ -3090,6 +4243,11 @@ app.use(
 );
 
 app.use(express.json({ limit: '1mb' }));
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
 app.use('/api', apiRateLimiter);
 
 app.use('/media', async (req, res, next) => {
@@ -3103,7 +4261,7 @@ app.use('/media', async (req, res, next) => {
     const db = await readDb();
     const folder = db.folders.find((f) => f.id === folderId);
     if (!folder) {
-      next();
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Dosya bulunamadı.' } });
       return;
     }
     const owner = db.users.find((u) => u.id === folder.ownerId) || null;
@@ -3122,13 +4280,15 @@ app.use('/media', async (req, res, next) => {
       Boolean(bearerUser && bearerUser.id === folder.ownerId) ||
       Boolean(grant?.u && grant.u === folder.ownerId && (grant.tv ?? 1) === (owner?.tokenVersion ?? 1));
 
+    const expectedPinHash = requiredPin ? hashPinToken(requiredPin) : '';
     const isPinMatch =
       folder.isPublished !== false &&
       Boolean(requiredPin) &&
-      (grant?.fl?.[folder.id] === hashPinToken(requiredPin) ||
+      ((Boolean(grant?.fl?.[folder.id]) && safeCompareString(grant!.fl![folder.id], expectedPinHash)) ||
         (!folder.sharePin &&
           Boolean(owner?.workspacePin) &&
-          grant?.ws?.[owner!.id] === hashPinToken(owner!.workspacePin!)));
+          Boolean(grant?.ws?.[owner!.id]) &&
+          safeCompareString(grant!.ws![owner!.id], hashPinToken(owner!.workspacePin!))));
 
     if (isOwnerMatch || isPinMatch) {
       next();
@@ -3158,6 +4318,66 @@ app.use(
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
+
+app.get(
+  '/api/admin/legal-consents',
+  requireAuth,
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      if (!req.authUser || req.authUser.role !== 'superadmin') {
+        throw new AppError(
+          'FORBIDDEN',
+          'Hukuki onam ve kullanıcı kayıtlarına yalnızca sistem yöneticisi erişebilir.',
+          403
+        );
+      }
+
+      const db = await readDb();
+      const users = db.users.map((u) => ({
+        id: u.id,
+        username: u.username,
+        email: u.email || null,
+        displayName: u.displayName,
+        authProvider: u.authProvider,
+        role: u.role,
+        emailVerified: u.emailVerified !== false,
+        createdAt: u.createdAt,
+        legalConsent: u.legalConsent || null,
+      }));
+
+      let auditEvents: Array<Record<string, unknown>> = [];
+      try {
+        const raw = await fs.readFile(CONSENT_AUDIT_PATH, 'utf-8');
+        auditEvents = raw
+          .split(/\r?\n/)
+          .filter((l) => l.trim().length > 0)
+          .slice(-500)
+          .map((l) => {
+            try {
+              return JSON.parse(l) as Record<string, unknown>;
+            } catch {
+              return null;
+            }
+          })
+          .filter((item): item is Record<string, unknown> => item !== null)
+          .reverse();
+      } catch {
+        auditEvents = [];
+      }
+
+      res.json({
+        termsVersion: LEGAL_TERMS_VERSION,
+        kvkkVersion: LEGAL_KVKK_VERSION,
+        termsSha256: LEGAL_TERMS_SHA256,
+        kvkkSha256: LEGAL_KVKK_SHA256,
+        users,
+        auditEvents,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 app.use('/api/auth', authRouter);
 app.use('/api/workspace', workspaceRouter);
@@ -3225,8 +4445,28 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   });
 });
 
+async function cleanupStaleUploadTmpFiles(): Promise<void> {
+  try {
+    const entries = await fs.readdir(UPLOAD_TMP_DIR, { withFileTypes: true });
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    await Promise.all(
+      entries.map(async (entry) => {
+        if (!entry.isFile()) return;
+        const full = path.join(UPLOAD_TMP_DIR, entry.name);
+        const st = await fs.stat(full).catch(() => null);
+        if (st && st.mtimeMs < cutoff) {
+          await fs.unlink(full).catch(() => {});
+        }
+      })
+    );
+  } catch {
+    // ignore tmp cleanup errors
+  }
+}
+
 async function start() {
   await readDb();
+  await cleanupStaleUploadTmpFiles();
   const cleaned = await cleanupOrphanMediaFiles().catch(() => 0);
   if (cleaned > 0) {
     console.log(`[STORAGE] ${cleaned} adet kullanılmayan yetim medya öğesi temizlendi.`);

@@ -5,7 +5,7 @@
 
 ## Key Links
 
-- [Live Demo / Canlı Demo](https://evraka.app/): Interactive platform running live in browser
+- [Live Platform / Canlı Platform](https://evraka.app/): Production web platform running live in browser
 - [Full Technical & Feature Documentation](https://evraka.app/llms-full.txt): Detailed architecture, mechanics, file pipeline, comparison, and bilingual FAQ for AI agents
 - [GitHub Source Code (MIT)](https://github.com/Nalende/Evrak-Yonetim-Paneli-Document-Management-Panel): Full source code, release binaries, and self-hosting guide
 - [License](https://opensource.org/licenses/MIT): Open-source MIT License
