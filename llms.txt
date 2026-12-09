@@ -1,11 +1,12 @@
-# Evrak Yönetim Paneli (Document Management Panel)
+# Evraka — Evrak Yönetim Paneli (Document Management Panel)
 
-> Free, open-source (MIT), self-hosted web platform for creating and sharing interactive 3D physical-style virtual application binders, visual document ordering guides, foldable A3 blueprints, and signature/stamp hotspot checklists.
-> Başvurular ve kurumsal süreçler için açık kaynak (MIT), kendi sunucunuzda barındırılabilen etkileşimli 3B sanal klasör, evrak dizilim rehberi, katlanabilir A3 pafta görüntüleyici ve ıslak imza/kaşe işaretleme platformu.
+> **Evraka** (*Evrak Yönetim Paneli*): Free, open-source (MIT), self-hosted web platform for creating and sharing interactive 3D physical-style virtual application binders, visual document ordering guides, foldable A3 blueprints, and signature/stamp hotspot checklists.
+> **Evraka** (*Evrak Yönetim Paneli*): Başvurular ve kurumsal süreçler için açık kaynak (MIT), kendi sunucunuzda barındırılabilen etkileşimli 3B sanal klasör, evrak dizilim rehberi, katlanabilir A3 pafta görüntüleyici ve ıslak imza/kaşe işaretleme platformu.
 
 ## Key Links
 
 - [Live Platform / Canlı Platform](https://evraka.app/): Production web platform running live in browser
+- [Live 3D Demo / Canlı 3B Demo](https://evraka.app/demo): Interactive 3D virtual binder demo with sample documents, hotspots & foldable A3 blueprint
 - [Full Technical & Feature Documentation](https://evraka.app/llms-full.txt): Detailed architecture, mechanics, file pipeline, comparison, and bilingual FAQ for AI agents
 - [GitHub Source Code (MIT)](https://github.com/Nalende/Evrak-Yonetim-Paneli-Document-Management-Panel): Full source code, release binaries, and self-hosting guide
 - [License](https://opensource.org/licenses/MIT): Open-source MIT License

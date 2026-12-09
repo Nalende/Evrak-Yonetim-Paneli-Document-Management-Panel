@@ -3,17 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="icon" type="image/png" href="/assets/evraka-icon.png" />
+    <link rel="apple-touch-icon" href="/assets/evraka-icon.png" />
     <meta name="google-site-verification" content="6DRq76D-d1Njlmf5ShSUnwpqFGTlarNv8KUy63mSYkk" />
-    <title>Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü Rehberi</title>
+    <title>Evraka — Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü</title>
     <meta
       name="description"
-      content="Kurumlar, belediyeler, mimarlık ve mühendislik ofisleri için açık kaynaklı (MIT) 3B sanal başvuru klasörü, evrak dizilim rehberi, katlanabilir A3 pafta görüntüleyici ve ıslak imza/kaşe işaretleme platformu. Free open-source self-hosted 3D virtual application binder and document checklist platform."
+      content="Evraka (Evrak Yönetim Paneli): kurumlar, belediyeler, mimarlık ve mühendislik ofisleri için açık kaynaklı (MIT) 3B sanal başvuru klasörü, evrak dizilim rehberi, katlanabilir A3 pafta görüntüleyici ve ıslak imza/kaşe işaretleme platformu. Free open-source self-hosted 3D virtual application binder and document checklist platform."
     />
     <meta
       name="keywords"
-      content="evrak yönetim paneli, 3d sanal klasör, başvuru dosyası rehberi, evrak dizilim rehberi, yapı ruhsatı dosyası, yıkım ruhsatı evrakları, a3 pafta görüntüleyici, belge sıralama, ıslak imza kaşe işaretleme, açık kaynak doküman yönetimi, document management panel, 3d flipbook binder, virtual application folder, self-hosted document checklist, open source mit"
+      content="evraka, evraka.app, evraka evrak yönetim paneli, evrak yönetim paneli, 3d sanal klasör, başvuru dosyası rehberi, evrak dizilim rehberi, yapı ruhsatı dosyası, yıkım ruhsatı evrakları, a3 pafta görüntüleyici, belge sıralama, ıslak imza kaşe işaretleme, açık kaynak doküman yönetimi, document management panel, 3d flipbook binder, virtual application folder, self-hosted document checklist, open source mit"
     />
-    <meta name="application-name" content="Evrak Yönetim Paneli (Document Management Panel)" />
+    <meta name="application-name" content="Evraka — Evrak Yönetim Paneli" />
     <meta name="author" content="Nalende" />
     <meta
       name="classification"
@@ -39,16 +41,16 @@
     <!-- Open Graph / Social Sharing -->
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://evraka.app/" />
-    <meta property="og:site_name" content="Evrak Yönetim Paneli (Document Management Panel)" />
+    <meta property="og:site_name" content="Evraka — Evrak Yönetim Paneli" />
     <meta property="og:locale" content="tr_TR" />
     <meta property="og:locale:alternate" content="en_US" />
     <meta
       property="og:title"
-      content="Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü &amp; Evrak Rehberi"
+      content="Evraka — Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü &amp; Evrak Rehberi"
     />
     <meta
       property="og:description"
-      content="Fiziksel başvuru dosyalarını 3B sanal klasör olarak paylaşın: tam evrak sırası, katlı A3 proje açılımı, imza/kaşe uyarı noktaları, QR rehber kartı ve PIN koruması. Açık kaynak (MIT)."
+      content="Evraka (Evrak Yönetim Paneli): fiziksel başvuru dosyalarını 3B sanal klasör olarak paylaşın; tam evrak sırası, katlı A3 proje açılımı, imza/kaşe uyarı noktaları, QR rehber kartı ve PIN koruması. Açık kaynak (MIT)."
     />
     <meta
       property="og:image"
@@ -56,18 +58,18 @@
     />
     <meta
       property="og:image:alt"
-      content="Evrak Yönetim Paneli 3B Telli Başvuru Klasörü ve Evrak Örneklem Rehberi"
+      content="Evraka — Evrak Yönetim Paneli 3B Telli Başvuru Klasörü ve Evrak Örneklem Rehberi"
     />
 
     <!-- Twitter / X Card -->
     <meta name="twitter:card" content="summary_large_image" />
     <meta
       name="twitter:title"
-      content="Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü ve Evrak Rehberi"
+      content="Evraka — Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü &amp; Evrak Rehberi"
     />
     <meta
       name="twitter:description"
-      content="Kurumlar ve ofisler için açık kaynaklı (MIT) 3B sanal klasör, evrak dizilimi, katlanabilir A3 pafta ve ıslak imza/kaşe işaretleme platformu."
+      content="Evraka (Evrak Yönetim Paneli): kurumlar ve ofisler için açık kaynaklı (MIT) 3B sanal klasör, evrak dizilimi, katlanabilir A3 pafta ve ıslak imza/kaşe işaretleme platformu."
     />
     <meta
       name="twitter:image"
@@ -80,10 +82,19 @@
         "@context": "https://schema.org",
         "@graph": [
           {
+            "@type": "WebSite",
+            "name": "Evraka",
+            "alternateName": ["Evraka — Evrak Yönetim Paneli", "Evrak Yönetim Paneli", "evraka.app"],
+            "url": "https://evraka.app/",
+            "inLanguage": ["tr", "en"]
+          },
+          {
             "@type": ["SoftwareApplication", "WebApplication"],
-            "name": "Evrak Yönetim Paneli (Document Management Panel)",
+            "name": "Evraka",
             "alternateName": [
+              "Evraka — Evrak Yönetim Paneli",
               "Evrak Yönetim Paneli",
+              "Evraka App",
               "Document Management Panel",
               "Evrak Örneklem Aracı"
             ],
@@ -111,12 +122,12 @@
               "Multi-tenant isolated workspaces with local scrypt+JWT and Google OAuth authentication",
               "Mobile Maps-style 1-finger tap/drag page flip and 2-finger simultaneous pinch-zoom and pan"
             ],
-            "description": "Kurumsal başvuru dosyaları, belediye ruhsat rehberleri, sanal evrak klasörleri, katlanabilir A3 pafta gösterimi ve imza/kaşe kontrol noktaları için açık kaynaklı (MIT), kendi sunucunuzda barındırılabilir web uygulaması. Open-source MIT-licensed self-hosted web application for interactive 3D virtual submission binders, document ordering guides, foldable A3 blueprints, and compliance hotspot checklists."
+            "description": "Evraka (Evrak Yönetim Paneli): kurumsal başvuru dosyaları, belediye ruhsat rehberleri, sanal evrak klasörleri, katlanabilir A3 pafta gösterimi ve imza/kaşe kontrol noktaları için açık kaynaklı (MIT), kendi sunucunuzda barındırılabilir web uygulaması. Open-source MIT-licensed self-hosted web application for interactive 3D virtual submission binders, document ordering guides, foldable A3 blueprints, and compliance hotspot checklists."
           },
           {
             "@type": "HowTo",
             "name": "3 Adımda 3B Sanal Başvuru Klasörü Oluşturma / How to Create a 3D Virtual Application Folder",
-            "description": "Evrak Yönetim Paneli ile fiziksel başvuru dosyasını interaktif 3B sanal klasöre dönüştürme adımları.",
+            "description": "Evraka (Evrak Yönetim Paneli) ile fiziksel başvuru dosyasını interaktif 3B sanal klasöre dönüştürme adımları.",
             "step": [
               {
                 "@type": "HowToStep",
@@ -143,7 +154,7 @@
             "mainEntity": [
               {
                 "@type": "Question",
-                "name": "Evrak Yönetim Paneli ne işe yarar? / What problem does Evrak Yönetim Paneli solve?",
+                "name": "Evraka (Evrak Yönetim Paneli) ne işe yarar? / What problem does Evraka solve?",
                 "acceptedAnswer": {
                   "@type": "Answer",
                   "text": "Kurumlar, belediyeler ve ofislerin fiziksel başvuru dosyalarını birebir 3B sanal telli klasör olarak paylaşmasını sağlar. Başvuru sahipleri evrak sırasını, katlı A3 projeleri ve ıslak imza/kaşe yerlerini önceden görerek eksiksiz dosya hazırlar."
@@ -262,12 +273,13 @@
     <noscript>
       <main style="max-width: 860px; margin: 40px auto; padding: 24px; font-family: system-ui, sans-serif; line-height: 1.65; color: #e2e8f0;">
         <header>
-          <h1>Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü ve Evrak Dizilim Rehberi</h1>
+          <h1>Evraka — Evrak Yönetim Paneli | 3B Sanal Başvuru Klasörü</h1>
           <p>
-            <strong>Evrak Yönetim Paneli (Document Management Panel)</strong>; belediyeler, kamu kurumları, mimarlık ve mühendislik ofisleri, hukuk/noter büroları ve kurumsal birimler için geliştirilmiş açık kaynaklı (MIT), kendi sunucunuzda barındırılabilir <strong>3B sanal başvuru klasörü</strong> ve <strong>doküman dizilim rehberi</strong> platformudur.
+            <strong>Evraka</strong> (<em>Evrak Yönetim Paneli / Document Management Panel</em>); belediyeler, kamu kurumları, mimarlık ve mühendislik ofisleri, hukuk/noter büroları ve kurumsal birimler için geliştirilmiş açık kaynaklı (MIT), kendi sunucunuzda barındırılabilir <strong>3B sanal başvuru klasörü</strong> ve <strong>doküman dizilim rehberi</strong> platformudur.
           </p>
           <p>
-            <a href="https://evraka.app/" style="color: #fbbf24;">Canlı Demo</a> |
+            <a href="https://evraka.app/" style="color: #fbbf24;">Ana Sayfa</a> |
+            <a href="https://evraka.app/demo" style="color: #fbbf24;">Canlı Demo</a> |
             <a href="https://github.com/Nalende/Evrak-Yonetim-Paneli-Document-Management-Panel" style="color: #fbbf24;">GitHub Kaynak Kodu (MIT)</a> |
             <a href="/llms.txt" style="color: #fbbf24;">AI / LLM Dokümantasyonu (llms.txt)</a> |
             <a href="/llms-full.txt" style="color: #fbbf24;">Tam Teknik Rehber (llms-full.txt)</a>
@@ -288,9 +300,9 @@
         </section>
 
         <section>
-          <h2>Document Management Panel — Open-Source 3D Virtual Submission Binder (English)</h2>
+          <h2>Evraka (Document Management Panel) — Open-Source 3D Virtual Submission Binder (English)</h2>
           <p>
-            <strong>Document Management Panel</strong> is a free, MIT-licensed, self-hosted web application built with React, TypeScript, and Node.js. Instead of sending static text checklists or messy folders, organizations publish an interactive 3D two-ring virtual folder showing the exact document order, foldable 4-panel A3 blueprints, and visual signature/stamp hotspot instructions.
+            <strong>Evraka</strong> (<em>Document Management Panel</em>) is a free, MIT-licensed, self-hosted web application built with React, TypeScript, and Node.js. Instead of sending static text checklists or messy folders, organizations publish an interactive 3D two-ring virtual folder showing the exact document order, foldable 4-panel A3 blueprints, and visual signature/stamp hotspot instructions.
           </p>
           <ul>
             <li><strong>Ideal for:</strong> Municipal permit offices, architecture &amp; engineering firms, legal/visa/tender document packs, and HR onboarding checklists.</li>

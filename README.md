@@ -1,18 +1,29 @@
-# Evrak Yönetim Paneli (Document Management Panel)
+# Evraka
 
 <p align="center">
-  <strong>Interactive 3D Virtual Application Folder &amp; Document Guide Platform</strong><br />
+  <strong>Evrak Yönetim Paneli (Document Management Panel)</strong><br />
+  Interactive 3D Virtual Application Folder &amp; Document Guide Platform<br />
   <em>Başvurular İçin Etkileşimli 3B Sanal Klasör ve Evrak Hazırlama Rehberi</em>
 </p>
 
 <p align="center">
   <a href="https://evraka.app"><strong>🌐 Live Platform / Canlı Platform: https://evraka.app</strong></a>
+  &nbsp;•&nbsp;
+  <a href="https://evraka.app/demo"><strong>🗂️ Live 3D Demo / Canlı 3B Demo: evraka.app/demo</strong></a>
 </p>
 
 <p align="center">
-  <a href="#-english--document-management-panel">🇬🇧 English</a>
+  <a href="./docs/evraka-reels-en.mp4"><strong>🎬 Product Story Video (9:16 Reels • EN Audio / TR Subtitles)</strong></a>
+</p>
+
+<p align="center">
+  <img src="./docs/evraka-demo.gif" alt="Evraka 3D Binder, Critical Spotlights &amp; Foldable A3 Demo" width="760" />
+</p>
+
+<p align="center">
+  <a href="#-english--evraka-document-management-panel">🇬🇧 English</a>
   &nbsp;•&nbsp;
-  <a href="#-türkçe--evrak-yönetim-paneli">🇹🇷 Türkçe</a>
+  <a href="#-türkçe--evraka-evrak-yönetim-paneli">🇹🇷 Türkçe</a>
   &nbsp;•&nbsp;
   <a href="./llms.txt">🤖 llms.txt</a>
   &nbsp;•&nbsp;
@@ -21,13 +32,13 @@
 
 ---
 
-## 🇬🇧 English — Document Management Panel
+## 🇬🇧 English — Evraka (Document Management Panel)
 
 ### 🌐 Live Platform
 
 Use the live production platform directly in your browser without installing anything:
 
-👉 **[https://evraka.app](https://evraka.app)**
+👉 **[https://evraka.app](https://evraka.app)** &nbsp;|&nbsp; Interactive 3D Demo: **[https://evraka.app/demo](https://evraka.app/demo)**
 
 ---
 
@@ -120,13 +131,13 @@ This project is open source under the **MIT License**. See [LICENSE](./LICENSE) 
 ---
 ---
 
-## 🇹🇷 Türkçe — Evrak Yönetim Paneli
+## 🇹🇷 Türkçe — Evraka (Evrak Yönetim Paneli)
 
 ### 🌐 Canlı Platform
 
 Kurulum yapmadan doğrudan tarayıcınızdan canlı sistemi hemen kullanmaya başlayabilirsiniz:
 
-👉 **[https://evraka.app](https://evraka.app)**
+👉 **[https://evraka.app](https://evraka.app)** &nbsp;|&nbsp; Canlı 3B Demo: **[https://evraka.app/demo](https://evraka.app/demo)**
 
 ---
 

@@ -1,10 +1,11 @@
-# Evrak Yönetim Paneli (Document Management Panel) — Full Technical & Product Documentation
+# Evraka — Evrak Yönetim Paneli (Document Management Panel) — Full Technical & Product Documentation
 
-> **Summary (EN):** Evrak Yönetim Paneli (*Document Management Panel*) is a free, MIT-licensed, open-source, self-hosted web platform for creating and sharing interactive 3D physical-style virtual application binders, visual document-ordering guides, foldable A3 blueprints, and signature/stamp hotspot checklists.
+> **Summary (EN):** **Evraka** (*Evrak Yönetim Paneli / Document Management Panel*) is a free, MIT-licensed, open-source, self-hosted web platform for creating and sharing interactive 3D physical-style virtual application binders, visual document-ordering guides, foldable A3 blueprints, and signature/stamp hotspot checklists.
 >
-> **Özet (TR):** Evrak Yönetim Paneli; belediyeler, kamu kurumları, mimarlık/mühendislik ofisleri ve kurumsal birimler için geliştirilmiş, açık kaynaklı (MIT), kendi sunucunuzda barındırılabilen etkileşimli 3B sanal başvuru klasörü, evrak dizilim rehberi, katlanabilir A3 pafta görüntüleyici ve ıslak imza/kaşe işaretleme platformudur.
+> **Özet (TR):** **Evraka** (*Evrak Yönetim Paneli*); belediyeler, kamu kurumları, mimarlık/mühendislik ofisleri ve kurumsal birimler için geliştirilmiş, açık kaynaklı (MIT), kendi sunucunuzda barındırılabilen etkileşimli 3B sanal başvuru klasörü, evrak dizilim rehberi, katlanabilir A3 pafta görüntüleyici ve ıslak imza/kaşe işaretleme platformudur.
 
 - **Live Platform / Canlı Platform:** https://evraka.app/
+- **Live 3D Demo / Canlı 3B Demo:** https://evraka.app/demo
 - **Concise LLM Index (`llms.txt`):** https://evraka.app/llms.txt
 - **Source Code (GitHub):** https://github.com/Nalende/Evrak-Yonetim-Paneli-Document-Management-Panel
 - **License:** MIT License (https://opensource.org/licenses/MIT)
@@ -82,7 +83,7 @@ Sending a plain text checklist or sharing a cloud folder full of loose PDFs regu
 
 ## 4. Comparison With Alternatives
 
-| Capability | Static PDF Checklist | Cloud Drive Folder (Drive/Dropbox) | Evrak Yönetim Paneli |
+| Capability | Static PDF Checklist | Cloud Drive Folder (Drive/Dropbox) | Evraka |
 | :--- | :---: | :---: | :---: |
 | Shows physical binder sequence | Partial (text only) | No (alphabetical/flat) | **Yes (3D ring-binder flipbook)** |
 | Interactive signature/stamp callouts | No | Comments only | **Yes (Spotlight visual hotspots)** |
@@ -96,7 +97,7 @@ Sending a plain text checklist or sharing a cloud folder full of loose PDFs regu
 ## 5. Frequently Asked Questions (FAQ)
 
 ### English
-**Q: What problem does Evrak Yönetim Paneli solve?**  
+**Q: What problem does Evraka (Evrak Yönetim Paneli) solve?**  
 A: It eliminates rejected physical application folders caused by missing signatures, omitted stamps, or wrong document sequence by letting organizations share an interactive 3D virtual sample binder online.
 
 **Q: Can it handle architectural A3 blueprints mixed with A4 forms?**  
@@ -109,7 +110,7 @@ A: PDF, JPG, PNG, WebP, Word (`.doc`, `.docx`), and Excel (`.xls`, `.xlsx`). The
 A: No. It runs with zero external database dependencies using local atomic JSON metadata and local media storage, making it trivial to self-host on a VPS or even a Windows PC.
 
 ### Türkçe
-**S: Evrak Yönetim Paneli ne işe yarar?**  
+**S: Evraka (Evrak Yönetim Paneli) ne işe yarar?**  
 C: Kurumların ve ofislerin fiziksel başvuru dosyalarını birebir 3B sanal klasör olarak yayınlamasını sağlar. Başvuru sahipleri evrakların tam dizilim sırasını görür, kritik ıslak imza/kaşe noktalarını inceler ve eksiksiz dosya hazırlar.
 
 **S: Klasör içindeki katlı A3 mimari veya mühendislik paftalarını gösterebilir mi?**  
